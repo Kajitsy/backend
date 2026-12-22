@@ -22,7 +22,10 @@ import {
     GetTrafficLimitCategoriesResponseModel,
     TrafficLimitCategoryResponseModel,
 } from './models';
-import { TrafficLimitCategoriesRepository } from './repositories/traffic-limit-categories.repository';
+import {
+    TrafficLimitCategoriesRepository,
+    type ITrafficLimitCategoryTagRuleInput,
+} from './repositories/traffic-limit-categories.repository';
 
 @Injectable()
 export class TrafficLimitCategoriesService {
@@ -70,6 +73,14 @@ export class TrafficLimitCategoriesService {
     ): Promise<TResult<TrafficLimitCategoryResponseModel>> {
         try {
             const category = await this.txHost.withTransaction(async () => {
+                const tagRules: ITrafficLimitCategoryTagRuleInput[] = (dto.tagRules ?? []).map(
+                    (rule) => ({
+                        tag: rule.tag,
+                        trafficLimitBytes: BigInt(rule.trafficLimitBytes),
+                        trafficLimitStrategy: rule.trafficLimitStrategy ?? RESET_PERIODS.NO_RESET,
+                    }),
+                );
+
                 const created = await this.trafficLimitCategoriesRepository.create({
                     name: dto.name.trim(),
                     description: dto.description ?? null,
@@ -77,16 +88,24 @@ export class TrafficLimitCategoriesService {
                     defaultTrafficLimitBytes: BigInt(dto.defaultTrafficLimitBytes ?? 0),
                     defaultTrafficLimitStrategy:
                         dto.defaultTrafficLimitStrategy ?? RESET_PERIODS.NO_RESET,
+                    tagRules,
                 });
 
-                if (!dto.applyToExistingUsers) {
+                if (
+                    !dto.applyToExistingUsers ||
+                    (!created.isAutoAssignEnabled && tagRules.length === 0)
+                ) {
                     return created;
                 }
 
                 await this.trafficLimitCategoriesRepository.applyCategoryToExistingUsers(
                     created.uuid,
-                    created.defaultTrafficLimitBytes,
-                    created.defaultTrafficLimitStrategy,
+                    {
+                        isAutoAssignEnabled: created.isAutoAssignEnabled,
+                        defaultTrafficLimitBytes: created.defaultTrafficLimitBytes,
+                        defaultTrafficLimitStrategy: created.defaultTrafficLimitStrategy,
+                        tagRules,
+                    },
                 );
 
                 return (
@@ -111,12 +130,22 @@ export class TrafficLimitCategoriesService {
         dto: UpdateTrafficLimitCategoryBodyDto,
     ): Promise<TResult<TrafficLimitCategoryResponseModel>> {
         try {
-            const updatedCategory = await this.txHost.withTransaction(async () => {
+            const txResult = await this.txHost.withTransaction(async () => {
                 const category = await this.trafficLimitCategoriesRepository.findByUUID(dto.uuid);
 
                 if (!category) {
-                    return null;
+                    return { notFound: true as const };
                 }
+
+                const tagRules: ITrafficLimitCategoryTagRuleInput[] | undefined =
+                    dto.tagRules !== undefined
+                        ? dto.tagRules.map((rule) => ({
+                              tag: rule.tag,
+                              trafficLimitBytes: BigInt(rule.trafficLimitBytes),
+                              trafficLimitStrategy:
+                                  rule.trafficLimitStrategy ?? RESET_PERIODS.NO_RESET,
+                          }))
+                        : undefined;
 
                 const updated = await this.trafficLimitCategoriesRepository.update({
                     uuid: category.uuid,
@@ -128,29 +157,104 @@ export class TrafficLimitCategoriesService {
                             ? BigInt(dto.defaultTrafficLimitBytes)
                             : undefined,
                     defaultTrafficLimitStrategy: dto.defaultTrafficLimitStrategy,
+                    tagRules,
                 });
 
-                if (!dto.applyToExistingUsers) {
-                    return updated;
+                if (
+                    !dto.applyToExistingUsers ||
+                    (!updated.isAutoAssignEnabled && updated.tagRules.length === 0)
+                ) {
+                    return {
+                        notFound: false as const,
+                        category: updated,
+                        profileUuids: [] as string[],
+                        reactivatedUserIds: [] as bigint[],
+                    };
                 }
 
                 await this.trafficLimitCategoriesRepository.applyCategoryToExistingUsers(
                     updated.uuid,
-                    updated.defaultTrafficLimitBytes,
-                    updated.defaultTrafficLimitStrategy,
+                    {
+                        isAutoAssignEnabled: updated.isAutoAssignEnabled,
+                        defaultTrafficLimitBytes: updated.defaultTrafficLimitBytes,
+                        defaultTrafficLimitStrategy: updated.defaultTrafficLimitStrategy,
+                        tagRules: updated.tagRules,
+                    },
                 );
 
-                return (
+                const [profileUuidsResult, affectedLimitedUserIds] = await Promise.all([
+                    this.queryBus.execute(
+                        new GetProfileUuidsByTrafficLimitCategoryQuery(updated.uuid),
+                    ),
+                    this.trafficLimitCategoriesRepository.getAffectedLimitedUserIdsByCategoryUuid(
+                        updated.uuid,
+                    ),
+                ]);
+
+                if (!profileUuidsResult.isOk) {
+                    this.logger.error(
+                        `Failed to fetch profile UUIDs for traffic limit category ${updated.uuid} during applyToExistingUsers`,
+                    );
+                }
+
+                let reactivatedUserIds: bigint[] = [];
+
+                if (affectedLimitedUserIds.length > 0) {
+                    const reconcileResult = await this.commandBus.execute(
+                        new ReconcileLimitedUsersCommand(affectedLimitedUserIds),
+                    );
+
+                    if (!reconcileResult.isOk) {
+                        throw new Error(
+                            `Failed to reconcile limited users for category ${updated.uuid}`,
+                        );
+                    }
+
+                    reactivatedUserIds = reconcileResult.response;
+                }
+
+                const refreshed =
                     (await this.trafficLimitCategoriesRepository.findByUUID(updated.uuid)) ??
-                    updated
-                );
+                    updated;
+
+                return {
+                    notFound: false as const,
+                    category: refreshed,
+                    profileUuids: profileUuidsResult.isOk ? profileUuidsResult.response : [],
+                    reactivatedUserIds,
+                };
             });
 
-            if (!updatedCategory) {
+            if (txResult.notFound) {
                 return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
             }
 
-            return ok(new TrafficLimitCategoryResponseModel(updatedCategory));
+            let restartedAllNodes = false;
+
+            if (txResult.reactivatedUserIds.length > 0) {
+                if (txResult.reactivatedUserIds.length >= 10_000) {
+                    await this.nodesQueuesService.startAllNodes({
+                        emitter: 'updateTrafficLimitCategory',
+                    });
+                    restartedAllNodes = true;
+                } else {
+                    await this.usersQueuesService.fireUserEventBulk({
+                        users: txResult.reactivatedUserIds.map((id: bigint) => ({ id })),
+                        userEvent: EVENTS.USER.ENABLED,
+                    });
+                }
+            }
+
+            if (!restartedAllNodes) {
+                for (const profileUuid of txResult.profileUuids) {
+                    await this.nodesQueuesService.startAllNodesByProfile({
+                        profileUuid,
+                        emitter: 'updateTrafficLimitCategory',
+                    });
+                }
+            }
+
+            return ok(new TrafficLimitCategoryResponseModel(txResult.category));
         } catch (error) {
             this.logger.error(error);
 

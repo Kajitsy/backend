@@ -36,11 +36,11 @@ export class BulkUpdateUserUsedTrafficBuilder {
             "traffic_limit_bytes",
             "traffic_limit_strategy"
         )
-        SELECT DISTINCT
+        SELECT DISTINCT ON (d."id", c."uuid")
             d."id",
             c."uuid",
-            c."default_traffic_limit_bytes",
-            c."default_traffic_limit_strategy"
+            COALESCE(r."traffic_limit_bytes", c."default_traffic_limit_bytes"),
+            COALESCE(r."traffic_limit_strategy", c."default_traffic_limit_strategy")
         FROM (VALUES ${values}) AS d("id", "node_uuid")
         INNER JOIN "users" u
             ON u."id" = d."id"
@@ -48,12 +48,16 @@ export class BulkUpdateUserUsedTrafficBuilder {
             ON n."uuid" = d."node_uuid"
         INNER JOIN "traffic_limit_categories" c
             ON c."uuid" = n."traffic_limit_category_uuid"
-           AND c."is_auto_assign_enabled" = true
-        WHERE NOT EXISTS (
-            SELECT 1 FROM "user_traffic_limits" utl
-            WHERE utl."user_id" = d."id"
-              AND utl."category_uuid" = c."uuid"
-        )
+        LEFT JOIN "traffic_limit_category_tag_rules" r
+            ON r."category_uuid" = c."uuid"
+           AND r."tag" = u."tag"
+        WHERE (r."uuid" IS NOT NULL OR c."is_auto_assign_enabled" = true)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM "user_traffic_limits" utl
+              WHERE utl."user_id" = d."id"
+                AND utl."category_uuid" = c."uuid"
+          )
         ORDER BY d."id", c."uuid"
         ON CONFLICT ("user_id", "category_uuid") DO NOTHING;
         `;

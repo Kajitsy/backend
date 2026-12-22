@@ -11,6 +11,14 @@ export class TrafficLimitCategoryResponseModel {
     public readonly defaultTrafficLimitStrategy: TResetPeriods;
     public readonly nodesCount: number;
     public readonly usersCount: number;
+    public readonly tagRules: {
+        uuid: string;
+        tag: string;
+        trafficLimitBytes: number;
+        trafficLimitStrategy: TResetPeriods;
+        createdAt: Date;
+        updatedAt: Date;
+    }[];
     public readonly createdAt: Date;
     public readonly updatedAt: Date;
 
@@ -23,6 +31,14 @@ export class TrafficLimitCategoryResponseModel {
         this.defaultTrafficLimitStrategy = entity.defaultTrafficLimitStrategy;
         this.nodesCount = entity.nodesCount;
         this.usersCount = entity.usersCount;
+        this.tagRules = (entity.tagRules ?? []).map((rule) => ({
+            uuid: rule.uuid,
+            tag: rule.tag,
+            trafficLimitBytes: Number(rule.trafficLimitBytes),
+            trafficLimitStrategy: rule.trafficLimitStrategy,
+            createdAt: rule.createdAt,
+            updatedAt: rule.updatedAt,
+        }));
         this.createdAt = entity.createdAt;
         this.updatedAt = entity.updatedAt;
     }

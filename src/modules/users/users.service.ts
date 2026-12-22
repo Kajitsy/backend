@@ -28,6 +28,8 @@ import { AddUsersToNodeEvent } from '@modules/nodes/events/add-users-to-node';
 import { RemoveUserFromNodeEvent } from '@modules/nodes/events/remove-user-from-node';
 import { RemoveUsersFromNodeEvent } from '@modules/nodes/events/remove-users-from-node';
 import { GetAutoAssignTrafficLimitCategoriesQuery } from '@modules/traffic-limit-categories/queries/get-auto-assign-traffic-limit-categories/get-auto-assign-traffic-limit-categories.query';
+import { GetTrafficLimitRulesByTagsQuery } from '@modules/traffic-limit-categories/queries/get-traffic-limit-rules-by-tags/get-traffic-limit-rules-by-tags.query';
+import type { ITrafficLimitTagRuleMatch } from '@modules/traffic-limit-categories/queries/get-traffic-limit-rules-by-tags/get-traffic-limit-rules-by-tags.query';
 import { GetUserSubscriptionRequestHistoryQuery } from '@modules/user-subscription-request-history/queries/get-user-subscription-request-history';
 
 import { UsersQueuesService } from '@queue/_users';
@@ -96,15 +98,39 @@ export class UsersService {
             });
 
             if (dto.trafficLimits === undefined) {
-                const autoAssignResult = await this.queryBus.execute(
-                    new GetAutoAssignTrafficLimitCategoriesQuery(),
-                );
-                if (autoAssignResult.isOk && autoAssignResult.response.length > 0) {
-                    trafficLimits = autoAssignResult.response.map((cat) => ({
+                const [autoAssignResult, tagRulesResult] = await Promise.all([
+                    this.queryBus.execute(new GetAutoAssignTrafficLimitCategoriesQuery()),
+                    dto.tag
+                        ? this.queryBus.execute(new GetTrafficLimitRulesByTagsQuery([dto.tag]))
+                        : Promise.resolve(null),
+                ]);
+
+                if (!autoAssignResult.isOk || (tagRulesResult && !tagRulesResult.isOk)) {
+                    return fail(ERRORS.CREATE_USER_ERROR);
+                }
+
+                const resolvedMap = new Map<string, IUserTrafficLimitInput>();
+
+                for (const cat of autoAssignResult.response) {
+                    resolvedMap.set(cat.uuid, {
                         categoryUuid: cat.uuid,
                         trafficLimitBytes: cat.defaultTrafficLimitBytes,
                         trafficLimitStrategy: cat.defaultTrafficLimitStrategy,
-                    }));
+                    });
+                }
+
+                if (tagRulesResult?.isOk) {
+                    for (const rule of tagRulesResult.response) {
+                        resolvedMap.set(rule.categoryUuid, {
+                            categoryUuid: rule.categoryUuid,
+                            trafficLimitBytes: rule.trafficLimitBytes,
+                            trafficLimitStrategy: rule.trafficLimitStrategy,
+                        });
+                    }
+                }
+
+                if (resolvedMap.size > 0) {
+                    trafficLimits = Array.from(resolvedMap.values());
                 }
             } else {
                 trafficLimits = dto.trafficLimits.map((limit) => ({
@@ -176,6 +202,8 @@ export class UsersService {
     }
 
     public async updateUser(dto: UpdateUserBodyDto): Promise<TResult<UserEntity>> {
+        let hasTagSyncedTrafficLimits = false;
+
         try {
             const {
                 username,
@@ -244,6 +272,76 @@ export class UsersService {
                     trafficLimitBytes: BigInt(limit.trafficLimitBytes),
                     trafficLimitStrategy: limit.trafficLimitStrategy,
                 }));
+            } else if (rest.tag !== undefined && rest.tag !== user.tag) {
+                const oldTag = user.tag;
+                const newTag = rest.tag;
+                const tagsToFetch = [oldTag, newTag].filter((t): t is string => Boolean(t));
+
+                if (tagsToFetch.length > 0) {
+                    const [autoAssignResult, tagRulesResult] = await Promise.all([
+                        this.queryBus.execute(new GetAutoAssignTrafficLimitCategoriesQuery()),
+                        this.queryBus.execute(new GetTrafficLimitRulesByTagsQuery(tagsToFetch)),
+                    ]);
+
+                    if (!autoAssignResult.isOk || !tagRulesResult.isOk) {
+                        return fail(ERRORS.UPDATE_USER_ERROR);
+                    }
+
+                    const autoAssignCategories = autoAssignResult.response;
+                    const tagRules: ITrafficLimitTagRuleMatch[] = tagRulesResult.response;
+
+                    const autoAssignMap = new Map(autoAssignCategories.map((c) => [c.uuid, c]));
+                    const oldTagRulesMap = new Map<string, ITrafficLimitTagRuleMatch>(
+                        tagRules
+                            .filter((r) => Boolean(oldTag) && r.tag === oldTag)
+                            .map((r) => [r.categoryUuid, r]),
+                    );
+                    const newTagRulesMap = new Map<string, ITrafficLimitTagRuleMatch>(
+                        tagRules
+                            .filter((r) => Boolean(newTag) && r.tag === newTag)
+                            .map((r) => [r.categoryUuid, r]),
+                    );
+
+                    if (oldTagRulesMap.size > 0 || newTagRulesMap.size > 0) {
+                        const nextMap = new Map<string, IUserTrafficLimitInput>(
+                            user.trafficLimits.map((l) => [
+                                l.categoryUuid,
+                                {
+                                    categoryUuid: l.categoryUuid,
+                                    trafficLimitBytes: l.trafficLimitBytes,
+                                    trafficLimitStrategy: l.trafficLimitStrategy,
+                                },
+                            ]),
+                        );
+
+                        for (const categoryUuid of oldTagRulesMap.keys()) {
+                            if (!newTagRulesMap.has(categoryUuid)) {
+                                const autoAssignDef = autoAssignMap.get(categoryUuid);
+                                if (autoAssignDef) {
+                                    nextMap.set(categoryUuid, {
+                                        categoryUuid,
+                                        trafficLimitBytes: autoAssignDef.defaultTrafficLimitBytes,
+                                        trafficLimitStrategy:
+                                            autoAssignDef.defaultTrafficLimitStrategy,
+                                    });
+                                } else {
+                                    nextMap.delete(categoryUuid);
+                                }
+                            }
+                        }
+
+                        for (const [categoryUuid, rule] of newTagRulesMap.entries()) {
+                            nextMap.set(categoryUuid, {
+                                categoryUuid,
+                                trafficLimitBytes: rule.trafficLimitBytes,
+                                trafficLimitStrategy: rule.trafficLimitStrategy,
+                            });
+                        }
+
+                        updateDto.trafficLimits = Array.from(nextMap.values());
+                        hasTagSyncedTrafficLimits = true;
+                    }
+                }
             }
 
             if (newActiveInternalSquadsUuids) {
@@ -290,7 +388,9 @@ export class UsersService {
                 );
             } else if (
                 updatedUser.status === USERS_STATUS.ACTIVE &&
-                (trafficLimits !== undefined || trafficLimitBytes !== undefined)
+                (trafficLimits !== undefined ||
+                    trafficLimitBytes !== undefined ||
+                    hasTagSyncedTrafficLimits)
             ) {
                 addToNode = true;
             }
@@ -320,7 +420,8 @@ export class UsersService {
             if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
                 const fieldName = String(error.meta?.field_name ?? '');
                 if (
-                    (!fieldName && Boolean(dto.trafficLimits?.length)) ||
+                    (!fieldName &&
+                        Boolean(dto.trafficLimits?.length || hasTagSyncedTrafficLimits)) ||
                     fieldName.includes('category_uuid') ||
                     fieldName.includes('traffic_limit_categories') ||
                     error.meta?.modelName === 'UserTrafficLimits'
