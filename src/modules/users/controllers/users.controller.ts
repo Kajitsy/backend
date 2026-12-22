@@ -25,6 +25,7 @@ import {
     GetUsersStreamCommand,
     GetUserSubscriptionRequestHistoryCommand,
     ResetUserTrafficCommand,
+    ResetUserTrafficLimitCommand,
     ResolveUserCommand,
     RevokeUserSubscriptionCommand,
     ExtendUserCommand,
@@ -47,6 +48,8 @@ import {
     GetUsersStreamResponseDto,
     GetUserSubscriptionRequestHistoryParamDto,
     GetUserSubscriptionRequestHistoryResponseDto,
+    ResetUserTrafficLimitBodyDto,
+    ResetUserTrafficLimitParamDto,
     ResetUserTrafficParamDto,
     ResolveUserBodyDto,
     ResolveUserResponseDto,
@@ -332,6 +335,26 @@ export class UsersController {
     })
     async resetUserTraffic(@Param() param: ResetUserTrafficParamDto): Promise<UserResponseDto> {
         const result = await this.usersService.resetUserTraffic(param.userId);
+
+        const data = errorHandler(result);
+        return {
+            response: new GetFullUserResponseModel(data, this.subPublicDomain),
+        };
+    }
+
+    @Endpoint({
+        command: ResetUserTrafficLimitCommand,
+        httpCode: HttpStatus.OK,
+        type: UserResponseDto,
+    })
+    async resetUserTrafficLimit(
+        @Param() params: ResetUserTrafficLimitParamDto,
+        @Body() body: ResetUserTrafficLimitBodyDto,
+    ): Promise<UserResponseDto> {
+        const result = await this.usersService.resetUserTrafficLimit(
+            BigInt(params.userId),
+            body.categoryUuid,
+        );
 
         const data = errorHandler(result);
         return {

@@ -379,6 +379,23 @@ export class NodesRepository implements ICrud<NodesEntity> {
             .filter((uuid): uuid is string => uuid !== null);
     }
 
+    public async getProfileUuidsByTrafficLimitCategoryUuid(
+        categoryUuid: string,
+    ): Promise<string[]> {
+        const result = await this.qb.kysely
+            .selectFrom('nodes')
+            .select('activeConfigProfileUuid')
+            .distinct()
+            .where('trafficLimitCategoryUuid', '=', getKyselyUuid(categoryUuid))
+            .where('isDisabled', '=', false)
+            .where('activeConfigProfileUuid', 'is not', null)
+            .execute();
+
+        return result
+            .map((value) => value.activeConfigProfileUuid)
+            .filter((uuid): uuid is string => uuid !== null);
+    }
+
     public async getProfileUuidsByNodeUuids(nodeUuids: string[]): Promise<string[]> {
         if (nodeUuids.length === 0) {
             return [];
@@ -406,7 +423,9 @@ export class NodesRepository implements ICrud<NodesEntity> {
         const result = await this.qb.kysely
             .updateTable('nodes')
             .set({
-                integrationUuids: sql<string[]>`array_remove(${sql.ref('nodes.integration_uuids')}, ${getKyselyUuid(integrationUuid)})`,
+                integrationUuids: sql<
+                    string[]
+                >`array_remove(${sql.ref('nodes.integration_uuids')}, ${getKyselyUuid(integrationUuid)})`,
             })
             .where(
                 sql<boolean>`${sql.ref('nodes.integration_uuids')} @> ARRAY[${getKyselyUuid(integrationUuid)}]`,

@@ -47,6 +47,20 @@ export class GetFullUserResponseModel {
         lastConnectedNodeUuid: string | null;
         firstConnectedAt: Date | null;
     };
+    public readonly trafficLimits: {
+        uuid: string;
+        categoryUuid: string;
+        categoryName: string;
+        trafficLimitBytes: number;
+        usedTrafficBytes: number;
+        lifetimeUsedTrafficBytes: number;
+        trafficLimitStrategy: TResetPeriods;
+        lastTrafficResetAt: Date | null;
+        lastTriggeredThreshold: number;
+        isLimited: boolean;
+        createdAt: Date;
+        updatedAt: Date;
+    }[];
 
     constructor(entity: UserEntity, subPublicDomain: string) {
         this.id = Number(entity.id);
@@ -89,6 +103,21 @@ export class GetFullUserResponseModel {
             lastConnectedNodeUuid: entity.userTraffic.lastConnectedNodeUuid,
             firstConnectedAt: entity.userTraffic.firstConnectedAt,
         };
+
+        this.trafficLimits = (entity.trafficLimits ?? []).map((limit) => ({
+            uuid: limit.uuid,
+            categoryUuid: limit.categoryUuid,
+            categoryName: limit.categoryName,
+            trafficLimitBytes: Number(limit.trafficLimitBytes),
+            usedTrafficBytes: Number(limit.usedTrafficBytes),
+            lifetimeUsedTrafficBytes: Number(limit.lifetimeUsedTrafficBytes),
+            trafficLimitStrategy: limit.trafficLimitStrategy,
+            lastTrafficResetAt: limit.lastTrafficResetAt,
+            lastTriggeredThreshold: limit.lastTriggeredThreshold,
+            isLimited: limit.isLimited,
+            createdAt: limit.createdAt,
+            updatedAt: limit.updatedAt,
+        }));
 
         this.subscriptionUrl = `https://${subPublicDomain}/${entity.shortUuid}`;
     }

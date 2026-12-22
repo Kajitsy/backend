@@ -4,6 +4,7 @@ import type {
     IUpdateUserDto,
     IUserOnlineStats,
     IUserStats,
+    IUserTrafficLimitInput,
 } from '../interfaces';
 
 import { TResetPeriods, TUsersStatus, USERS_STATUS } from '@contract/constants';
@@ -33,6 +34,43 @@ import {
 } from '../entities';
 import { UserTrafficEntity } from '../entities/user-traffic.entity';
 import { UserConverter } from '../users.converter';
+import { areAllUserLimitsExhausted } from '../utils';
+
+export interface IUpdateExceededTrafficUsersResult {
+    globallyLimitedUsers: { id: bigint }[];
+    newlyLimitedCategories: { userId: bigint; vlessUuid: string; categoryUuid: string }[];
+    newlyLimitedBaseUsers: { userId: bigint; vlessUuid: string; assignedCategoryUuids: string[] }[];
+}
+
+const EFFECTIVE_USED_TRAFFIC_SQL = sql<number>`("user_traffic"."used_traffic_bytes" + COALESCE((SELECT SUM("used_traffic_bytes") FROM "user_traffic_limits" WHERE "user_id" = "users"."id"), 0))`;
+
+const EFFECTIVE_TRAFFIC_LIMIT_SQL = sql<number>`((CASE WHEN "users"."traffic_limit_bytes" > 0 THEN "users"."traffic_limit_bytes" ELSE 0 END) + COALESCE((SELECT SUM("traffic_limit_bytes") FROM "user_traffic_limits" WHERE "user_id" = "users"."id" AND "traffic_limit_bytes" > 0), 0))`;
+
+const ALL_LIMITS_EXHAUSTED_SQL = sql<boolean>`(
+    (
+        NOT EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
+        AND "user_traffic"."is_base_traffic_limited" = true
+    )
+    OR (
+        EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
+        AND NOT EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id" AND utl."is_limited" = false)
+        AND ("users"."traffic_limit_bytes" = 0 OR "user_traffic"."is_base_traffic_limited" = true)
+    )
+)`;
+
+const NOT_ALL_LIMITS_EXHAUSTED_SQL = sql<boolean>`(
+    (
+        NOT EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
+        AND "user_traffic"."is_base_traffic_limited" = false
+    )
+    OR (
+        EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
+        AND (
+            EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id" AND utl."is_limited" = false)
+            OR ("users"."traffic_limit_bytes" > 0 AND "user_traffic"."is_base_traffic_limited" = false)
+        )
+    )
+)`;
 
 const USERS_FILTER_COLUMN_MAP = {
     id: sql.ref('users.id'),
@@ -53,15 +91,15 @@ const USERS_FILTER_COLUMN_MAP = {
     'userTraffic.onlineAt': sql.ref('user_traffic.online_at'),
     'userTraffic.firstConnectedAt': sql.ref('user_traffic.first_connected_at'),
     'userTraffic.lifetimeUsedTrafficBytes': sql.ref('user_traffic.lifetime_used_traffic_bytes'),
-    usedTrafficBytes: sql.ref('user_traffic.used_traffic_bytes'),
+    usedTrafficBytes: EFFECTIVE_USED_TRAFFIC_SQL,
     hwidDeviceLimit: sql.ref('users.hwid_device_limit'),
-    trafficLimitBytes: sql.ref('users.traffic_limit_bytes'),
+    trafficLimitBytes: EFFECTIVE_TRAFFIC_LIMIT_SQL,
 
     activeInternalSquads: null,
     nodeName: null,
 } as const;
 
-const NUMERIC_FILTER_IDS = new Set(['hwidDeviceLimit', 'trafficLimitBytes']);
+const NUMERIC_FILTER_IDS = new Set(['hwidDeviceLimit', 'trafficLimitBytes', 'usedTrafficBytes']);
 
 type AllowedUsersFilterId = keyof typeof USERS_FILTER_COLUMN_MAP;
 
@@ -78,6 +116,7 @@ export class UsersRepository {
     public async create(
         entity: BaseUserEntity,
         internalSquadUuids: string[] = [],
+        trafficLimits?: IUserTrafficLimitInput[],
     ): Promise<{
         id: bigint;
     }> {
@@ -99,6 +138,19 @@ export class UsersRepository {
                         internalSquadUuid,
                     })),
                 },
+                ...(trafficLimits && trafficLimits.length > 0
+                    ? {
+                          trafficLimits: {
+                              createMany: {
+                                  data: trafficLimits.map((limit) => ({
+                                      categoryUuid: limit.categoryUuid,
+                                      trafficLimitBytes: limit.trafficLimitBytes,
+                                      trafficLimitStrategy: limit.trafficLimitStrategy,
+                                  })),
+                              },
+                          },
+                      }
+                    : {}),
             },
         });
 
@@ -121,6 +173,7 @@ export class UsersRepository {
         return await this.prisma.tx.$queryRaw<{ id: bigint }[]>(query);
     }
 
+    @Transactional()
     public async updateStatusAndTrafficAndResetAt(
         id: bigint,
         lastResetAt: Date,
@@ -134,26 +187,206 @@ export class UsersRepository {
                 lastTriggeredThreshold: 0,
                 traffic: {
                     update: {
-                        usedTrafficBytes: 0,
+                        usedTrafficBytes: 0n,
+                        isBaseTrafficLimited: false,
                     },
                 },
             },
         });
+
+        await this.prisma.tx.userTrafficLimits.updateMany({
+            where: { userId: id },
+            data: {
+                usedTrafficBytes: 0n,
+                isLimited: false,
+                lastTrafficResetAt: lastResetAt,
+                lastTriggeredThreshold: 0,
+            },
+        });
     }
 
-    public async updateExceededTrafficUsers(): Promise<{ id: bigint }[]> {
-        const result = await this.qb.kysely
+    @Transactional()
+    public async resetSingleTrafficLimit(
+        userId: bigint,
+        categoryUuid: string | null,
+        lastResetAt: Date,
+    ): Promise<{
+        user: UserEntity;
+        wasGloballyLimited: boolean;
+        wasLimitExhausted: boolean;
+    } | null> {
+        const existingUser = await this.findUniqueByCriteria(
+            { id: userId },
+            { activeInternalSquads: true },
+        );
+
+        if (!existingUser) {
+            return null;
+        }
+
+        const wasGloballyLimited = existingUser.status === USERS_STATUS.LIMITED;
+        let wasLimitExhausted = false;
+
+        if (categoryUuid === null) {
+            wasLimitExhausted = existingUser.userTraffic.isBaseTrafficLimited;
+
+            await this.prisma.tx.users.update({
+                where: { id: userId },
+                data: {
+                    lastTrafficResetAt: lastResetAt,
+                    lastTriggeredThreshold: 0,
+                    traffic: {
+                        update: {
+                            usedTrafficBytes: 0n,
+                            isBaseTrafficLimited: false,
+                        },
+                    },
+                },
+            });
+        } else {
+            const existingLimit = await this.prisma.tx.userTrafficLimits.findUnique({
+                where: {
+                    userId_categoryUuid: {
+                        userId,
+                        categoryUuid,
+                    },
+                },
+            });
+
+            if (!existingLimit) {
+                return null;
+            }
+
+            wasLimitExhausted = existingLimit.isLimited;
+
+            await this.prisma.tx.userTrafficLimits.update({
+                where: { uuid: existingLimit.uuid },
+                data: {
+                    usedTrafficBytes: 0n,
+                    isLimited: false,
+                    lastTrafficResetAt: lastResetAt,
+                    lastTriggeredThreshold: 0,
+                },
+            });
+        }
+
+        let updatedUser = await this.findUniqueByCriteria(
+            { id: userId },
+            { activeInternalSquads: true },
+        );
+
+        if (!updatedUser) {
+            return null;
+        }
+
+        if (
+            updatedUser.status === USERS_STATUS.LIMITED &&
+            !areAllUserLimitsExhausted(updatedUser)
+        ) {
+            await this.prisma.tx.users.update({
+                where: { id: userId },
+                data: { status: USERS_STATUS.ACTIVE },
+            });
+
+            updatedUser = await this.findUniqueByCriteria(
+                { id: userId },
+                { activeInternalSquads: true },
+            );
+
+            if (!updatedUser) {
+                return null;
+            }
+        }
+
+        return {
+            user: updatedUser,
+            wasGloballyLimited,
+            wasLimitExhausted,
+        };
+    }
+
+    @Transactional()
+    public async updateExceededTrafficUsers(): Promise<IUpdateExceededTrafficUsersResult> {
+        const now = new Date();
+
+        const newlyLimitedCategories = await this.qb.kysely
+            .updateTable('userTrafficLimits')
+            .set({ isLimited: true, updatedAt: now })
+            .from('users')
+            .whereRef('users.id', '=', 'userTrafficLimits.userId')
+            .where('users.status', '=', USERS_STATUS.ACTIVE)
+            .where('userTrafficLimits.isLimited', '=', false)
+            .where('userTrafficLimits.trafficLimitBytes', '>', 0n)
+            .whereRef(
+                'userTrafficLimits.usedTrafficBytes',
+                '>=',
+                'userTrafficLimits.trafficLimitBytes',
+            )
+            .returning([
+                'userTrafficLimits.userId',
+                'users.vlessUuid',
+                'userTrafficLimits.categoryUuid',
+            ])
+            .execute();
+
+        const rawNewlyLimitedBaseUsers = await this.qb.kysely
+            .updateTable('userTraffic')
+            .set({ isBaseTrafficLimited: true })
+            .from('users')
+            .whereRef('users.id', '=', 'userTraffic.id')
+            .where('users.status', '=', USERS_STATUS.ACTIVE)
+            .where('userTraffic.isBaseTrafficLimited', '=', false)
+            .where('users.trafficLimitBytes', '>', 0n)
+            .whereRef('userTraffic.usedTrafficBytes', '>=', 'users.trafficLimitBytes')
+            .returning(['users.id as userId', 'users.vlessUuid'])
+            .execute();
+
+        let newlyLimitedBaseUsers: {
+            userId: bigint;
+            vlessUuid: string;
+            assignedCategoryUuids: string[];
+        }[] = [];
+
+        if (rawNewlyLimitedBaseUsers.length > 0) {
+            const baseUserIds = rawNewlyLimitedBaseUsers.map((u) => u.userId);
+            const assignedRows = await this.qb.kysely
+                .selectFrom('userTrafficLimits')
+                .select(['userId', 'categoryUuid'])
+                .where('userId', 'in', baseUserIds)
+                .execute();
+
+            const categoriesByUserId = new Map<bigint, string[]>();
+            for (const row of assignedRows) {
+                const list = categoriesByUserId.get(row.userId);
+                if (list) {
+                    list.push(row.categoryUuid);
+                } else {
+                    categoriesByUserId.set(row.userId, [row.categoryUuid]);
+                }
+            }
+
+            newlyLimitedBaseUsers = rawNewlyLimitedBaseUsers.map((u) => ({
+                userId: u.userId,
+                vlessUuid: u.vlessUuid,
+                assignedCategoryUuids: categoriesByUserId.get(u.userId) ?? [],
+            }));
+        }
+
+        const globallyLimitedUsers = await this.qb.kysely
             .updateTable('users')
-            .set({ status: USERS_STATUS.LIMITED })
+            .set({ status: USERS_STATUS.LIMITED, updatedAt: now })
             .from('userTraffic')
             .whereRef('userTraffic.id', '=', 'users.id')
             .where('users.status', '=', USERS_STATUS.ACTIVE)
-            .where('users.trafficLimitBytes', '!=', 0n)
-            .whereRef('userTraffic.usedTrafficBytes', '>=', 'users.trafficLimitBytes')
+            .where(ALL_LIMITS_EXHAUSTED_SQL)
             .returning(['users.id'])
             .execute();
 
-        return result;
+        return {
+            globallyLimitedUsers,
+            newlyLimitedCategories,
+            newlyLimitedBaseUsers,
+        };
     }
 
     public async findUsersByExpireAt(start: Date, end: Date): Promise<{ id: bigint }[]> {
@@ -207,7 +440,9 @@ export class UsersRepository {
         filterModes,
         sorting,
     }: GetUsersQueryDto): Promise<[UserEntity[], number]> {
-        let qb = this.baseUsersQb.selectAll().select((eb) => this.includeActiveInternalSquads(eb));
+        let qb = this.baseUsersQb
+            .selectAll()
+            .select((eb) => [this.includeActiveInternalSquads(eb), this.includeTrafficLimits(eb)]);
 
         if (filters?.length) {
             qb = this.applyUsersFilters(qb, filters, filterModes);
@@ -217,13 +452,22 @@ export class UsersRepository {
             for (const sort of sorting) {
                 if (sort.id === 'usedTrafficPercentage') {
                     qb = qb.orderBy(
-                        (eb) =>
-                            eb(
-                                eb.cast<number>('userTraffic.usedTrafficBytes', 'numeric'),
-                                '/',
-                                eb.fn<number>('nullif', ['users.trafficLimitBytes', sql.lit(0)]),
-                            ),
+                        sql`(${EFFECTIVE_USED_TRAFFIC_SQL})::numeric / NULLIF(${EFFECTIVE_TRAFFIC_LIMIT_SQL}, 0)`,
                         (ob) => (sort.desc ? ob.desc() : ob.asc()).nullsLast(),
+                    );
+                    continue;
+                }
+
+                if (sort.id === 'usedTrafficBytes') {
+                    qb = qb.orderBy(EFFECTIVE_USED_TRAFFIC_SQL, (ob) =>
+                        (sort.desc ? ob.desc() : ob.asc()).nullsLast(),
+                    );
+                    continue;
+                }
+
+                if (sort.id === 'trafficLimitBytes') {
+                    qb = qb.orderBy(EFFECTIVE_TRAFFIC_LIMIT_SQL, (ob) =>
+                        (sort.desc ? ob.desc() : ob.asc()).nullsLast(),
                     );
                     continue;
                 }
@@ -258,7 +502,9 @@ export class UsersRepository {
             externalSquadUuid,
         } = dto;
 
-        let qb = this.baseUsersQb.selectAll().select((eb) => this.includeActiveInternalSquads(eb));
+        let qb = this.baseUsersQb
+            .selectAll()
+            .select((eb) => [this.includeActiveInternalSquads(eb), this.includeTrafficLimits(eb)]);
 
         if (cursor) {
             qb = qb.where('users.id', '>', BigInt(cursor));
@@ -438,7 +684,10 @@ export class UsersRepository {
                 .selectFrom('users')
                 .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
                 .selectAll()
-                .select((eb) => this.includeActiveInternalSquads(eb))
+                .select((eb) => [
+                    this.includeActiveInternalSquads(eb),
+                    this.includeTrafficLimits(eb),
+                ])
                 .offset(start)
                 .limit(size)
                 .orderBy('users.id', 'desc')
@@ -456,19 +705,103 @@ export class UsersRepository {
 
     @Transactional()
     public async update(dto: IUpdateUserDto): Promise<UserEntity | null> {
-        const { id, activeInternalSquads, ...data } = dto;
+        const { id, activeInternalSquads, trafficLimits, isBaseTrafficLimited, ...data } = dto;
 
         await this.prisma.tx.users.update({
             select: {
                 id: true,
             },
             where: { id },
-            data,
+            data: {
+                ...data,
+                ...(isBaseTrafficLimited !== undefined
+                    ? {
+                          traffic: {
+                              update: {
+                                  isBaseTrafficLimited,
+                              },
+                          },
+                      }
+                    : {}),
+            },
         });
 
         if (activeInternalSquads) {
             await this.removeUserFromInternalSquads(id);
             await this.addUserToInternalSquads(id, activeInternalSquads);
+        }
+
+        if (trafficLimits !== undefined) {
+            const existingLimits = await this.prisma.tx.userTrafficLimits.findMany({
+                where: { userId: id },
+            });
+
+            const existingByCategory = new Map(
+                existingLimits.map((limit) => [limit.categoryUuid, limit]),
+            );
+            const incomingCategoryUuids = new Set(trafficLimits.map((limit) => limit.categoryUuid));
+
+            const removedUuids = existingLimits
+                .filter((limit) => !incomingCategoryUuids.has(limit.categoryUuid))
+                .map((limit) => limit.uuid);
+
+            if (removedUuids.length > 0) {
+                await this.prisma.tx.userTrafficLimits.deleteMany({
+                    where: { uuid: { in: removedUuids } },
+                });
+            }
+
+            const toInsert: {
+                userId: bigint;
+                categoryUuid: string;
+                trafficLimitBytes: bigint;
+                trafficLimitStrategy: TResetPeriods;
+                usedTrafficBytes: bigint;
+                lifetimeUsedTrafficBytes: bigint;
+                isLimited: boolean;
+            }[] = [];
+
+            for (const incoming of trafficLimits) {
+                const existing = existingByCategory.get(incoming.categoryUuid);
+                if (existing) {
+                    const limitChanged = existing.trafficLimitBytes !== incoming.trafficLimitBytes;
+                    const isLimited =
+                        incoming.trafficLimitBytes > 0n &&
+                        existing.usedTrafficBytes >= incoming.trafficLimitBytes;
+
+                    if (
+                        limitChanged ||
+                        existing.trafficLimitStrategy !== incoming.trafficLimitStrategy ||
+                        existing.isLimited !== isLimited
+                    ) {
+                        await this.prisma.tx.userTrafficLimits.update({
+                            where: { uuid: existing.uuid },
+                            data: {
+                                trafficLimitBytes: incoming.trafficLimitBytes,
+                                trafficLimitStrategy: incoming.trafficLimitStrategy,
+                                isLimited,
+                                ...(limitChanged ? { lastTriggeredThreshold: 0 } : {}),
+                            },
+                        });
+                    }
+                } else {
+                    toInsert.push({
+                        userId: id,
+                        categoryUuid: incoming.categoryUuid,
+                        trafficLimitBytes: incoming.trafficLimitBytes,
+                        trafficLimitStrategy: incoming.trafficLimitStrategy,
+                        usedTrafficBytes: 0n,
+                        lifetimeUsedTrafficBytes: 0n,
+                        isLimited: false,
+                    });
+                }
+            }
+
+            if (toInsert.length > 0) {
+                await this.prisma.tx.userTrafficLimits.createMany({
+                    data: toInsert,
+                });
+            }
         }
 
         return await this.findUniqueByCriteria({ id }, { activeInternalSquads: true });
@@ -497,6 +830,7 @@ export class UsersRepository {
             .selectFrom('users')
             .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
             .selectAll()
+            .select((eb) => this.includeTrafficLimits(eb))
             .$if(includeOptions.activeInternalSquads, (qb) =>
                 qb.select((eb) => this.includeActiveInternalSquads(eb)),
             )
@@ -601,20 +935,27 @@ export class UsersRepository {
     public async resetUserTraffic(
         strategy: TResetPeriods,
         batchSize: number = 50_000,
-    ): Promise<void> {
+    ): Promise<bigint[]> {
+        const restoredActiveUserIdSet = new Set<bigint>();
+        const now = new Date();
+
         let targetIdsQuery = this.qb.kysely
             .selectFrom('users')
-            .select('id')
-            .where('trafficLimitStrategy', '=', strategy)
-            .where('status', '!=', USERS_STATUS.LIMITED)
-            .orderBy('id');
+            .select('users.id')
+            .where('users.trafficLimitStrategy', '=', strategy)
+            .where('users.status', '!=', USERS_STATUS.LIMITED)
+            .orderBy('users.id');
 
         if (strategy === 'MONTH_ROLLING') {
             targetIdsQuery = targetIdsQuery
-                .where(sql`("created_at" + interval '1 month')::date`, '<=', sql`CURRENT_DATE`)
+                .where(
+                    sql`("users"."created_at" + interval '1 month')::date`,
+                    '<=',
+                    sql`CURRENT_DATE`,
+                )
                 .where(
                     sql`LEAST(
-                                EXTRACT(DAY FROM "created_at"),
+                                EXTRACT(DAY FROM "users"."created_at"),
                                 EXTRACT(DAY FROM date_trunc('month', CURRENT_DATE) + interval '1 month - 1 day')
                             )`,
                     '=',
@@ -626,71 +967,201 @@ export class UsersRepository {
 
         this.logger.log(`Found ${targetIds.length} users with strategy ${strategy} to reset`);
 
-        if (targetIds.length === 0) {
-            return;
-        }
+        if (targetIds.length > 0) {
+            const startTime = getTime();
 
-        const startTime = getTime();
+            for (let i = 0; i < targetIds.length; i += batchSize) {
+                const batchIds = targetIds.slice(i, i + batchSize);
+                const batchStartTime = getTime();
 
-        const now = new Date();
+                const restoredRows = await this.qb.kysely
+                    .with('lockedUsers', (db) =>
+                        db
+                            .selectFrom('users')
+                            .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
+                            .select([
+                                'users.id',
+                                'users.status',
+                                'userTraffic.isBaseTrafficLimited as wasBaseLimited',
+                            ])
+                            .where(
+                                sql<boolean>`"users"."id" = ANY(string_to_array(${batchIds.map((r) => r.id).join(',')}, ',')::bigint[])`,
+                            )
+                            .where('users.status', '!=', USERS_STATUS.LIMITED)
+                            .orderBy('users.id')
+                            .forUpdate(),
+                    )
+                    .with('updateUsers', (db) =>
+                        db
+                            .updateTable('users')
+                            .from('lockedUsers')
+                            .whereRef('users.id', '=', 'lockedUsers.id')
+                            .set({
+                                lastTrafficResetAt: now,
+                                lastTriggeredThreshold: 0,
+                            })
+                            .returning([
+                                'users.id',
+                                'lockedUsers.status',
+                                'lockedUsers.wasBaseLimited',
+                            ]),
+                    )
+                    .with('updateTraffic', (db) =>
+                        db
+                            .updateTable('userTraffic')
+                            .from('updateUsers')
+                            .whereRef('userTraffic.id', '=', 'updateUsers.id')
+                            .set({
+                                usedTrafficBytes: 0n,
+                                isBaseTrafficLimited: false,
+                            })
+                            .returning([
+                                'userTraffic.id',
+                                'updateUsers.status',
+                                'updateUsers.wasBaseLimited',
+                            ]),
+                    )
+                    .selectFrom('updateTraffic')
+                    .select('id')
+                    .where('status', '=', USERS_STATUS.ACTIVE)
+                    .where('wasBaseLimited', '=', true)
+                    .execute();
 
-        for (let i = 0; i < targetIds.length; i += batchSize) {
-            const batchIds = targetIds.slice(i, i + batchSize);
+                for (const row of restoredRows) {
+                    restoredActiveUserIdSet.add(row.id);
+                }
 
-            const batchStartTime = getTime();
-
-            await this.qb.kysely
-                .with('lockedUsers', (db) =>
-                    db
-                        .selectFrom('users')
-                        .select('id')
-                        .where(
-                            sql<boolean>`"users"."id" = ANY(string_to_array(${batchIds.map((r) => r.id).join(',')}, ',')::bigint[])`,
-                        )
-                        .forUpdate(),
-                )
-                .with('updateUsers', (db) =>
-                    db
-                        .updateTable('users')
-                        .from('lockedUsers')
-                        .whereRef('users.id', '=', 'lockedUsers.id')
-                        .set({
-                            lastTrafficResetAt: now,
-                            lastTriggeredThreshold: 0,
-                        })
-                        .returning('users.id'),
-                )
-                .updateTable('userTraffic')
-                .from('updateUsers')
-                .whereRef('userTraffic.id', '=', 'updateUsers.id')
-                .set({ usedTrafficBytes: 0n })
-                .execute();
+                this.logger.log(
+                    `Reset batch ${Math.min(i + batchSize, targetIds.length)} of ${targetIds.length} users in ${formatExecutionTime(batchStartTime)}`,
+                );
+            }
 
             this.logger.log(
-                `Reset batch ${i + batchSize} of ${targetIds.length} users in ${formatExecutionTime(batchStartTime)}`,
+                `Reset completed: ${targetIds.length} users in ${formatExecutionTime(startTime)} for strategy ${strategy}`,
             );
         }
 
+        let limitTargetUuidsQuery = this.qb.kysely
+            .selectFrom('userTrafficLimits')
+            .innerJoin('users', 'users.id', 'userTrafficLimits.userId')
+            .select('userTrafficLimits.uuid')
+            .where('userTrafficLimits.trafficLimitStrategy', '=', strategy)
+            .where('users.status', '!=', USERS_STATUS.LIMITED)
+            .orderBy('userTrafficLimits.uuid');
+
+        if (strategy === 'MONTH_ROLLING') {
+            limitTargetUuidsQuery = limitTargetUuidsQuery
+                .where(
+                    sql`("user_traffic_limits"."created_at" + interval '1 month')::date`,
+                    '<=',
+                    sql`CURRENT_DATE`,
+                )
+                .where(
+                    sql`LEAST(
+                                EXTRACT(DAY FROM "user_traffic_limits"."created_at"),
+                                EXTRACT(DAY FROM date_trunc('month', CURRENT_DATE) + interval '1 month - 1 day')
+                            )`,
+                    '=',
+                    sql`EXTRACT(DAY FROM CURRENT_DATE)`,
+                );
+        }
+
+        const limitTargetUuids = await limitTargetUuidsQuery.execute();
+
         this.logger.log(
-            `Reset completed: ${targetIds.length} users in ${formatExecutionTime(startTime)} for strategy ${strategy}`,
+            `Found ${limitTargetUuids.length} user traffic limits with strategy ${strategy} to reset`,
         );
+
+        if (limitTargetUuids.length > 0) {
+            const startTime = getTime();
+
+            for (let i = 0; i < limitTargetUuids.length; i += batchSize) {
+                const batchUuids = limitTargetUuids.slice(i, i + batchSize);
+                const batchStartTime = getTime();
+
+                const restoredRows = await this.qb.kysely
+                    .with('lockedLimits', (db) =>
+                        db
+                            .selectFrom('userTrafficLimits')
+                            .innerJoin('users', 'users.id', 'userTrafficLimits.userId')
+                            .select([
+                                'userTrafficLimits.uuid',
+                                'userTrafficLimits.userId',
+                                'users.status',
+                                'userTrafficLimits.isLimited as wasLimited',
+                            ])
+                            .where(
+                                sql<boolean>`"user_traffic_limits"."uuid" = ANY(string_to_array(${batchUuids.map((r) => r.uuid).join(',')}, ',')::uuid[])`,
+                            )
+                            .where('users.status', '!=', USERS_STATUS.LIMITED)
+                            .orderBy('userTrafficLimits.uuid')
+                            .forUpdate(),
+                    )
+                    .with('updatedLimits', (db) =>
+                        db
+                            .updateTable('userTrafficLimits')
+                            .from('lockedLimits')
+                            .whereRef('userTrafficLimits.uuid', '=', 'lockedLimits.uuid')
+                            .set({
+                                usedTrafficBytes: 0n,
+                                isLimited: false,
+                                lastTrafficResetAt: now,
+                                lastTriggeredThreshold: 0,
+                                updatedAt: now,
+                            })
+                            .returning([
+                                'userTrafficLimits.userId',
+                                'lockedLimits.status',
+                                'lockedLimits.wasLimited',
+                            ]),
+                    )
+                    .selectFrom('updatedLimits')
+                    .select('userId')
+                    .distinct()
+                    .where('status', '=', USERS_STATUS.ACTIVE)
+                    .where('wasLimited', '=', true)
+                    .execute();
+
+                for (const row of restoredRows) {
+                    restoredActiveUserIdSet.add(row.userId);
+                }
+
+                this.logger.log(
+                    `Reset category limits batch ${Math.min(i + batchSize, limitTargetUuids.length)} of ${limitTargetUuids.length} in ${formatExecutionTime(batchStartTime)}`,
+                );
+            }
+
+            this.logger.log(
+                `Category limits reset completed: ${limitTargetUuids.length} limits in ${formatExecutionTime(startTime)} for strategy ${strategy}`,
+            );
+        }
+
+        return Array.from(restoredActiveUserIdSet);
     }
 
+    @Transactional()
     public async resetLimitedUserTraffic(strategy: TResetPeriods): Promise<{ id: bigint }[]> {
+        const now = new Date();
+        const touchedUserIdSet = new Set<bigint>();
+
         let targetIdsQuery = this.qb.kysely
             .selectFrom('users')
-            .select('id')
-            .where('trafficLimitStrategy', '=', strategy)
-            .where('status', '=', USERS_STATUS.LIMITED)
-            .orderBy('id')
+            .select('users.id')
+            .where('users.trafficLimitStrategy', '=', strategy)
+            .where('users.status', '=', USERS_STATUS.LIMITED)
+            .orderBy('users.id')
             .forUpdate();
 
         if (strategy === 'MONTH_ROLLING') {
             targetIdsQuery = targetIdsQuery
-                .where(sql`("created_at" + interval '1 month')::date`, '<=', sql`CURRENT_DATE`)
+                .where(
+                    sql`("users"."created_at" + interval '1 month')::date`,
+                    '<=',
+                    sql`CURRENT_DATE`,
+                )
                 .where(
                     sql`LEAST(
-                            EXTRACT(DAY FROM "created_at"),
+                            EXTRACT(DAY FROM "users"."created_at"),
                             EXTRACT(DAY FROM date_trunc('month', CURRENT_DATE) + interval '1 month - 1 day')
                         )`,
                     '=',
@@ -698,7 +1169,7 @@ export class UsersRepository {
                 );
         }
 
-        const result = await this.qb.kysely
+        const touchedBaseUsers = await this.qb.kysely
             .with('targetUsers', () => targetIdsQuery)
             .with('updateUsers', (db) =>
                 db
@@ -706,20 +1177,98 @@ export class UsersRepository {
                     .from('targetUsers')
                     .whereRef('users.id', '=', 'targetUsers.id')
                     .set({
-                        lastTrafficResetAt: new Date(),
+                        lastTrafficResetAt: now,
                         lastTriggeredThreshold: 0,
-                        status: USERS_STATUS.ACTIVE,
                     })
                     .returning('users.id'),
             )
             .updateTable('userTraffic')
             .from('updateUsers')
             .whereRef('userTraffic.id', '=', 'updateUsers.id')
-            .set({ usedTrafficBytes: 0n })
+            .set({
+                usedTrafficBytes: 0n,
+                isBaseTrafficLimited: false,
+            })
             .returning('userTraffic.id')
             .execute();
 
-        return result;
+        for (const row of touchedBaseUsers) {
+            touchedUserIdSet.add(row.id);
+        }
+
+        let limitTargetQuery = this.qb.kysely
+            .selectFrom('userTrafficLimits')
+            .innerJoin('users', 'users.id', 'userTrafficLimits.userId')
+            .select('userTrafficLimits.uuid')
+            .where('userTrafficLimits.trafficLimitStrategy', '=', strategy)
+            .where('users.status', '=', USERS_STATUS.LIMITED)
+            .orderBy('userTrafficLimits.uuid')
+            .forUpdate();
+
+        if (strategy === 'MONTH_ROLLING') {
+            limitTargetQuery = limitTargetQuery
+                .where(
+                    sql`("user_traffic_limits"."created_at" + interval '1 month')::date`,
+                    '<=',
+                    sql`CURRENT_DATE`,
+                )
+                .where(
+                    sql`LEAST(
+                            EXTRACT(DAY FROM "user_traffic_limits"."created_at"),
+                            EXTRACT(DAY FROM date_trunc('month', CURRENT_DATE) + interval '1 month - 1 day')
+                        )`,
+                    '=',
+                    sql`EXTRACT(DAY FROM CURRENT_DATE)`,
+                );
+        }
+
+        const touchedLimitUsers = await this.qb.kysely
+            .with('targetLimits', () => limitTargetQuery)
+            .updateTable('userTrafficLimits')
+            .from('targetLimits')
+            .whereRef('userTrafficLimits.uuid', '=', 'targetLimits.uuid')
+            .set({
+                usedTrafficBytes: 0n,
+                isLimited: false,
+                lastTrafficResetAt: now,
+                lastTriggeredThreshold: 0,
+                updatedAt: now,
+            })
+            .returning('userTrafficLimits.userId as id')
+            .execute();
+
+        for (const row of touchedLimitUsers) {
+            touchedUserIdSet.add(row.id);
+        }
+
+        if (touchedUserIdSet.size === 0) {
+            return [];
+        }
+
+        const reactivatedIds = await this.reconcileLimitedUsersByIds(Array.from(touchedUserIdSet));
+
+        return reactivatedIds.map((id) => ({ id }));
+    }
+
+    public async reconcileLimitedUsersByIds(userIds: bigint[]): Promise<bigint[]> {
+        if (userIds.length === 0) {
+            return [];
+        }
+
+        const result = await this.qb.kysely
+            .updateTable('users')
+            .set({ status: USERS_STATUS.ACTIVE, updatedAt: new Date() })
+            .from('userTraffic')
+            .whereRef('userTraffic.id', '=', 'users.id')
+            .where('users.status', '=', USERS_STATUS.LIMITED)
+            .where(
+                sql<boolean>`"users"."id" = ANY(string_to_array(${userIds.map((id) => id.toString()).join(',')}, ',')::bigint[])`,
+            )
+            .where(NOT_ALL_LIMITS_EXHAUSTED_SQL)
+            .returning(['users.id'])
+            .execute();
+
+        return result.map((row) => row.id);
     }
 
     public async deleteManyByStatus(status: TUsersStatus, limit?: number): Promise<number> {
@@ -739,6 +1288,7 @@ export class UsersRepository {
 
     public async *getUsersForConfigStream(
         activeInbounds: ConfigProfileInboundEntity[],
+        trafficLimitCategoryUuid: string | null = null,
     ): AsyncGenerator<UserForConfigEntity[]> {
         const BATCH_SIZE = 100_000;
         let lastTId: bigint | null = null;
@@ -747,7 +1297,35 @@ export class UsersRepository {
         while (hasMoreData) {
             const builder = this.qb.kysely
                 .selectFrom('users')
+                .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
                 .where('users.status', '=', USERS_STATUS.ACTIVE)
+                .$if(trafficLimitCategoryUuid !== null, (qb) =>
+                    qb
+                        .leftJoin('userTrafficLimits', (join) =>
+                            join
+                                .onRef('userTrafficLimits.userId', '=', 'users.id')
+                                .on(
+                                    'userTrafficLimits.categoryUuid',
+                                    '=',
+                                    getKyselyUuid(trafficLimitCategoryUuid!),
+                                ),
+                        )
+                        .where((eb) =>
+                            eb.or([
+                                eb.and([
+                                    eb('userTrafficLimits.uuid', 'is not', null),
+                                    eb('userTrafficLimits.isLimited', '=', false),
+                                ]),
+                                eb.and([
+                                    eb('userTrafficLimits.uuid', 'is', null),
+                                    eb('userTraffic.isBaseTrafficLimited', '=', false),
+                                ]),
+                            ]),
+                        ),
+                )
+                .$if(trafficLimitCategoryUuid === null, (qb) =>
+                    qb.where('userTraffic.isBaseTrafficLimited', '=', false),
+                )
                 .innerJoin('internalSquadMembers', 'internalSquadMembers.userId', 'users.id')
                 .innerJoin(
                     'internalSquadInbounds',
@@ -926,27 +1504,27 @@ export class UsersRepository {
         return result.count;
     }
 
+    @Transactional()
     public async bulkSyncLimitedUsers(): Promise<number> {
+        await this.qb.kysely
+            .updateTable('userTraffic')
+            .from('users')
+            .whereRef('userTraffic.id', '=', 'users.id')
+            .set({
+                isBaseTrafficLimited: sql<boolean>`("users"."traffic_limit_bytes" > 0 AND "user_traffic"."used_traffic_bytes" >= "users"."traffic_limit_bytes")`,
+            })
+            .where(
+                sql<boolean>`"user_traffic"."is_base_traffic_limited" IS DISTINCT FROM ("users"."traffic_limit_bytes" > 0 AND "user_traffic"."used_traffic_bytes" >= "users"."traffic_limit_bytes")`,
+            )
+            .execute();
+
         const res = await this.qb.kysely
             .updateTable('users')
-            .set({ status: USERS_STATUS.ACTIVE })
+            .set({ status: USERS_STATUS.ACTIVE, updatedAt: new Date() })
             .from('userTraffic')
             .whereRef('userTraffic.id', '=', 'users.id')
             .where('users.status', '=', USERS_STATUS.LIMITED)
-            .where((eb) =>
-                eb.or([
-                    // trafficLimitBytes = 0
-                    eb('users.trafficLimitBytes', '=', 0n),
-
-                    // trafficLimitBytes > 0 AND usedTrafficBytes < trafficLimitBytes
-                    eb.and([
-                        eb('users.trafficLimitBytes', '>', 0n),
-                        eb('userTraffic.usedTrafficBytes', '<', eb.ref('users.trafficLimitBytes')),
-                    ]),
-
-                    eb('userTraffic.usedTrafficBytes', '=', 0n),
-                ]),
-            )
+            .where(NOT_ALL_LIMITS_EXHAUSTED_SQL)
             .executeTakeFirst();
 
         return Number(res?.numUpdatedRows ?? 0n);
@@ -1042,7 +1620,7 @@ export class UsersRepository {
                 'in',
                 userIds.map((userId) => BigInt(userId)),
             )
-            .select((eb) => this.includeActiveInternalSquads(eb))
+            .select((eb) => [this.includeActiveInternalSquads(eb), this.includeTrafficLimits(eb)])
             .orderBy('users.id', 'asc')
             .execute();
 
@@ -1143,11 +1721,14 @@ export class UsersRepository {
     ): Promise<UserWithResolvedInboundEntity | null> {
         const result = await this.qb.kysely
             .selectFrom('users')
+            .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
             .select((eb) => [
                 'users.id',
                 'users.trojanPassword',
                 'users.vlessUuid',
                 'users.ssPassword',
+                'userTraffic.isBaseTrafficLimited',
+                this.includeTrafficLimitStatuses(eb),
                 jsonArrayFrom(
                     eb
                         .selectFrom('internalSquadMembers')
@@ -1194,13 +1775,20 @@ export class UsersRepository {
     public async getUsersWithResolvedInbounds(
         ids: bigint[],
     ): Promise<UserWithResolvedInboundEntity[]> {
+        if (ids.length === 0) {
+            return [];
+        }
+
         const result = await this.qb.kysely
             .selectFrom('users')
+            .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
             .select((eb) => [
                 'users.id',
                 'users.trojanPassword',
                 'users.vlessUuid',
                 'users.ssPassword',
+                'userTraffic.isBaseTrafficLimited',
+                this.includeTrafficLimitStatuses(eb),
                 jsonArrayFrom(
                     eb
                         .selectFrom('internalSquadMembers')
@@ -1329,11 +1917,57 @@ export class UsersRepository {
         ).as('activeInternalSquads');
     }
 
+    private includeTrafficLimits(eb: ExpressionBuilder<DB, 'users'>) {
+        return jsonArrayFrom(
+            eb
+                .selectFrom('userTrafficLimits')
+                .innerJoin(
+                    'trafficLimitCategories',
+                    'trafficLimitCategories.uuid',
+                    'userTrafficLimits.categoryUuid',
+                )
+                .select((utlEb) => [
+                    'userTrafficLimits.uuid',
+                    'userTrafficLimits.categoryUuid',
+                    'trafficLimitCategories.name as categoryName',
+                    sql<string>`${utlEb.ref('userTrafficLimits.trafficLimitBytes')}::text`.as(
+                        'trafficLimitBytes',
+                    ),
+                    sql<string>`${utlEb.ref('userTrafficLimits.usedTrafficBytes')}::text`.as(
+                        'usedTrafficBytes',
+                    ),
+                    sql<string>`${utlEb.ref('userTrafficLimits.lifetimeUsedTrafficBytes')}::text`.as(
+                        'lifetimeUsedTrafficBytes',
+                    ),
+                    'userTrafficLimits.trafficLimitStrategy',
+                    'userTrafficLimits.lastTrafficResetAt',
+                    'userTrafficLimits.lastTriggeredThreshold',
+                    'userTrafficLimits.isLimited',
+                    'userTrafficLimits.createdAt',
+                    'userTrafficLimits.updatedAt',
+                ])
+                .whereRef('userTrafficLimits.userId', '=', 'users.id')
+                .orderBy('userTrafficLimits.createdAt', 'asc'),
+        ).as('trafficLimits');
+    }
+
+    private includeTrafficLimitStatuses(eb: ExpressionBuilder<DB, 'users'>) {
+        return jsonArrayFrom(
+            eb
+                .selectFrom('userTrafficLimits')
+                .select(['userTrafficLimits.categoryUuid', 'userTrafficLimits.isLimited'])
+                .whereRef('userTrafficLimits.userId', '=', 'users.id'),
+        )
+            .$notNull()
+            .as('trafficLimitStatuses');
+    }
+
     public async findNotConnectedUsers(startDate: Date, endDate: Date): Promise<UserEntity[]> {
         const result = await this.qb.kysely
             .selectFrom('users')
             .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
             .selectAll()
+            .select((eb) => this.includeTrafficLimits(eb))
             .where('status', '=', 'ACTIVE')
             .where('userTraffic.firstConnectedAt', 'is', null)
             .where('userTraffic.onlineAt', 'is', null)

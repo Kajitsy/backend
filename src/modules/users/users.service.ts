@@ -47,6 +47,7 @@ import {
     ResolveUserResponseModel,
 } from './models';
 import { UsersRepository } from './repositories/users.repository';
+import { areAllUserLimitsExhausted } from './utils';
 
 @Injectable()
 export class UsersService {
@@ -90,7 +91,17 @@ export class UsersService {
                 externalSquadUuid: dto.externalSquadUuid,
             });
 
-            const { id } = await this.userRepository.create(userEntity, dto.activeInternalSquads);
+            const trafficLimits = dto.trafficLimits?.map((limit) => ({
+                categoryUuid: limit.categoryUuid,
+                trafficLimitBytes: BigInt(limit.trafficLimitBytes),
+                trafficLimitStrategy: limit.trafficLimitStrategy,
+            }));
+
+            const { id } = await this.userRepository.create(
+                userEntity,
+                dto.activeInternalSquads,
+                trafficLimits,
+            );
 
             const result = await this.getUserByUniqueFields({ id });
 
@@ -131,6 +142,18 @@ export class UsersService {
                 }
             }
 
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
+                const fieldName = String(error.meta?.field_name ?? '');
+                if (
+                    !fieldName ||
+                    fieldName.includes('category_uuid') ||
+                    fieldName.includes('traffic_limit_categories') ||
+                    error.meta?.modelName === 'UserTrafficLimits'
+                ) {
+                    return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
+                }
+            }
+
             return fail(ERRORS.CREATE_USER_ERROR);
         }
     }
@@ -143,6 +166,7 @@ export class UsersService {
                 trafficLimitBytes,
                 telegramId,
                 activeInternalSquads: newActiveInternalSquadsUuids,
+                trafficLimits,
                 status,
                 ...rest
             } = dto;
@@ -180,18 +204,6 @@ export class UsersService {
                 newUserEntity.status = 'DISABLED';
             }
 
-            if (trafficLimitBytes !== undefined) {
-                if (user.status === 'LIMITED' && trafficLimitBytes >= 0) {
-                    if (
-                        BigInt(trafficLimitBytes) > user.trafficLimitBytes ||
-                        trafficLimitBytes === 0
-                    ) {
-                        newUserEntity.status = 'ACTIVE';
-                        addToNode = true;
-                    }
-                }
-            }
-
             if (user.status === 'EXPIRED' && dto.expireAt && !dto.status) {
                 const now = dayjs.utc();
                 const newExpireDate = dayjs.utc(dto.expireAt);
@@ -208,6 +220,21 @@ export class UsersService {
             const updateDto: IUpdateUserDto = {
                 ...newUserEntity,
             };
+
+            if (trafficLimitBytes !== undefined) {
+                const nextTrafficLimitBytes = BigInt(trafficLimitBytes);
+                updateDto.isBaseTrafficLimited =
+                    nextTrafficLimitBytes > 0n &&
+                    user.userTraffic.usedTrafficBytes >= nextTrafficLimitBytes;
+            }
+
+            if (trafficLimits !== undefined) {
+                updateDto.trafficLimits = trafficLimits.map((limit) => ({
+                    categoryUuid: limit.categoryUuid,
+                    trafficLimitBytes: BigInt(limit.trafficLimitBytes),
+                    trafficLimitStrategy: limit.trafficLimitStrategy,
+                }));
+            }
 
             if (newActiveInternalSquadsUuids) {
                 const currentInternalSquadsUuids = user.activeInternalSquads.map(
@@ -227,10 +254,55 @@ export class UsersService {
                 }
             }
 
-            const updatedUser = await this.userRepository.update(updateDto);
+            let updatedUser = await this.userRepository.update(updateDto);
 
             if (!updatedUser) {
                 return fail(ERRORS.UPDATE_USER_ERROR);
+            }
+
+            const limitsExhausted = areAllUserLimitsExhausted(updatedUser);
+
+            if (
+                updatedUser.status === USERS_STATUS.LIMITED &&
+                !limitsExhausted &&
+                status !== USERS_STATUS.DISABLED
+            ) {
+                await this.userRepository.updateUserStatus(updatedUser.id, USERS_STATUS.ACTIVE);
+                const refreshedUser = await this.userRepository.findUniqueByCriteria(
+                    { id: updatedUser.id },
+                    { activeInternalSquads: true },
+                );
+                if (!refreshedUser) {
+                    return fail(ERRORS.UPDATE_USER_ERROR);
+                }
+                updatedUser = refreshedUser;
+                addToNode = true;
+            } else if (updatedUser.status === USERS_STATUS.ACTIVE && limitsExhausted) {
+                await this.userRepository.updateUserStatus(updatedUser.id, USERS_STATUS.LIMITED);
+                const refreshedUser = await this.userRepository.findUniqueByCriteria(
+                    { id: updatedUser.id },
+                    { activeInternalSquads: true },
+                );
+                if (!refreshedUser) {
+                    return fail(ERRORS.UPDATE_USER_ERROR);
+                }
+                updatedUser = refreshedUser;
+                removeFromNode = true;
+                addToNode = false;
+
+                this.eventEmitter.emit(
+                    EVENTS.USER.LIMITED,
+                    new UserEvent({
+                        user: updatedUser,
+                        event: EVENTS.USER.LIMITED,
+                    }),
+                );
+            } else if (
+                updatedUser.status === USERS_STATUS.ACTIVE &&
+                !limitsExhausted &&
+                (trafficLimits !== undefined || trafficLimitBytes !== undefined)
+            ) {
+                addToNode = true;
             }
 
             if (updatedUser.status === USERS_STATUS.ACTIVE && addToNode && !removeFromNode) {
@@ -254,6 +326,18 @@ export class UsersService {
             return ok(updatedUser);
         } catch (error) {
             this.logger.error(error);
+
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
+                const fieldName = String(error.meta?.field_name ?? '');
+                if (
+                    !fieldName ||
+                    fieldName.includes('category_uuid') ||
+                    fieldName.includes('traffic_limit_categories') ||
+                    error.meta?.modelName === 'UserTrafficLimits'
+                ) {
+                    return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
+                }
+            }
 
             return fail(ERRORS.UPDATE_USER_ERROR);
         }
@@ -517,18 +601,19 @@ export class UsersService {
 
     public async resetUserTraffic(userId: number): Promise<TResult<UserEntity>> {
         try {
-            const user = await this.userRepository.getPartialUserByUniqueFields(
+            const user = await this.userRepository.findUniqueByCriteria(
                 { id: BigInt(userId) },
-                ['id', 'status'],
+                { activeInternalSquads: false },
             );
 
             if (!user) return fail(ERRORS.USER_NOT_FOUND);
 
-            let status = undefined;
-            if (user.status === USERS_STATUS.LIMITED) {
-                status = USERS_STATUS.ACTIVE;
-                this.eventBus.publish(new AddUserToNodeEvent(user.id));
-            }
+            const hadAnyExhaustedLimit =
+                user.status === USERS_STATUS.LIMITED ||
+                user.userTraffic.isBaseTrafficLimited ||
+                user.trafficLimits.some((limit) => limit.isLimited);
+
+            const status = user.status === USERS_STATUS.LIMITED ? USERS_STATUS.ACTIVE : undefined;
 
             await this.userRepository.updateStatusAndTrafficAndResetAt(user.id, new Date(), status);
 
@@ -540,6 +625,10 @@ export class UsersService {
             );
 
             if (!newUser) return fail(ERRORS.USER_NOT_FOUND);
+
+            if (hadAnyExhaustedLimit && newUser.status === USERS_STATUS.ACTIVE) {
+                this.eventBus.publish(new AddUserToNodeEvent(newUser.id));
+            }
 
             if (user.status === USERS_STATUS.LIMITED) {
                 this.eventEmitter.emit(
@@ -560,6 +649,61 @@ export class UsersService {
             );
 
             return ok(newUser);
+        } catch (error) {
+            this.logger.error(error);
+            return fail(ERRORS.RESET_USER_TRAFFIC_ERROR);
+        }
+    }
+
+    public async resetUserTrafficLimit(
+        userId: bigint,
+        categoryUuid: string | null,
+    ): Promise<TResult<UserEntity>> {
+        try {
+            const existingUser = await this.userRepository.getPartialUserByUniqueFields(
+                { id: userId },
+                ['id'],
+            );
+
+            if (!existingUser) {
+                return fail(ERRORS.USER_NOT_FOUND);
+            }
+
+            const result = await this.userRepository.resetSingleTrafficLimit(
+                userId,
+                categoryUuid,
+                new Date(),
+            );
+
+            if (!result) {
+                return fail(ERRORS.USER_TRAFFIC_LIMIT_NOT_FOUND);
+            }
+
+            const { user, wasGloballyLimited, wasLimitExhausted } = result;
+
+            if (user.status === USERS_STATUS.ACTIVE && (wasGloballyLimited || wasLimitExhausted)) {
+                this.eventBus.publish(new AddUserToNodeEvent(user.id));
+            }
+
+            if (wasGloballyLimited && user.status === USERS_STATUS.ACTIVE) {
+                this.eventEmitter.emit(
+                    EVENTS.USER.ENABLED,
+                    new UserEvent({
+                        user,
+                        event: EVENTS.USER.ENABLED,
+                    }),
+                );
+            }
+
+            this.eventEmitter.emit(
+                EVENTS.USER.TRAFFIC_RESET,
+                new UserEvent({
+                    user,
+                    event: EVENTS.USER.TRAFFIC_RESET,
+                }),
+            );
+
+            return ok(user);
         } catch (error) {
             this.logger.error(error);
             return fail(ERRORS.RESET_USER_TRAFFIC_ERROR);

@@ -5,6 +5,7 @@ import { BulkDeleteByStatusHandler } from './bulk-delete-by-status';
 import { BulkIncrementUsedTrafficHandler } from './bulk-increment-used-traffic';
 import { BulkSyncUsersHandler } from './bulk-sync-users';
 import { BulkUpdateAllUsersHandler } from './bulk-update-all-users';
+import { ReconcileLimitedUsersHandler } from './reconcile-limited-users';
 import { ResetUserTrafficHandler } from './reset-user-traffic';
 import { RevokeUserSubscriptionHandler } from './revoke-user-subscription';
 import { TriggerThresholdNotificationHandler } from './trigger-threshold-notification';
@@ -26,4 +27,5 @@ export const COMMANDS = [
     BulkUpdateAllUsersHandler,
     BulkSyncUsersHandler,
     BulkAllExtendExpirationDateHandler,
+    ReconcileLimitedUsersHandler,
 ];

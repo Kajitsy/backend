@@ -10,6 +10,7 @@ export * from './get-user-by-username.dto';
 export * from './get-user-subscription-request-history.dto';
 export * from './get-users-stream.dto';
 export * from './get-users.dto';
+export * from './reset-user-traffic-limit.dto';
 export * from './reset-user-traffic.dto';
 export * from './resolve-user.dto';
 export * from './revoke-user-subscription.dto';

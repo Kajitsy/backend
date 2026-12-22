@@ -5,19 +5,22 @@ import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
 
 import { fail, ok, TResult } from '@common/types';
 
-import { UsersRepository } from '../../repositories/users.repository';
+import {
+    IUpdateExceededTrafficUsersResult,
+    UsersRepository,
+} from '../../repositories/users.repository';
 import { UpdateExceededTrafficUsersCommand } from './update-exceeded-users.command';
 
 @CommandHandler(UpdateExceededTrafficUsersCommand)
 export class UpdateExceededTrafficUsersHandler implements ICommandHandler<
     UpdateExceededTrafficUsersCommand,
-    TResult<{ id: bigint }[]>
+    TResult<IUpdateExceededTrafficUsersResult>
 > {
     public readonly logger = new Logger(UpdateExceededTrafficUsersHandler.name);
 
     constructor(private readonly usersRepository: UsersRepository) {}
 
-    async execute(): Promise<TResult<{ id: bigint }[]>> {
+    async execute(): Promise<TResult<IUpdateExceededTrafficUsersResult>> {
         try {
             const result = await this.usersRepository.updateExceededTrafficUsers();
 

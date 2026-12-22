@@ -11,6 +11,7 @@ import { GetNodesRecapHandler } from './get-nodes-recap';
 import { GetNodesSystemStatsHandler } from './get-nodes-system-stats';
 import { GetOnlineNodesHandler } from './get-online-nodes';
 import { GetProfileUuidsByIntegrationUuidHandler } from './get-profile-uuids-by-integration-uuid';
+import { GetProfileUuidsByTrafficLimitCategoryHandler } from './get-profile-uuids-by-traffic-limit-category';
 
 export const QUERIES = [
     GetEnabledNodesHandler,
@@ -23,6 +24,7 @@ export const QUERIES = [
     GetEnabledNodesPartialHandler,
     GetNodesByPluginUuidHandler,
     GetProfileUuidsByIntegrationUuidHandler,
+    GetProfileUuidsByTrafficLimitCategoryHandler,
     GetNodeIdByUuidHandler,
     GetNodesRecapHandler,
     GetNodesSystemStatsHandler,

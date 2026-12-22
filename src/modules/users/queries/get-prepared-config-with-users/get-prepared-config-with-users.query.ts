@@ -19,6 +19,7 @@ export class GetPreparedConfigWithUsersQuery extends Query<
     constructor(
         public readonly configProfileUuid: string,
         public readonly activeInbounds: ConfigProfileInboundEntity[],
+        public readonly trafficLimitCategoryUuid: string | null = null,
     ) {
         super();
     }

@@ -1,23 +1,32 @@
+import { ERRORS } from '@contract/constants';
+
 import { Logger } from '@nestjs/common';
 import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
+
+import { fail, ok, TResult } from '@common/types';
 
 import { UsersRepository } from '../../repositories/users.repository';
 import { BatchResetUserTrafficCommand } from './batch-reset-user-traffic.command';
 
 @CommandHandler(BatchResetUserTrafficCommand)
-export class BatchResetUserTrafficHandler implements ICommandHandler<BatchResetUserTrafficCommand> {
+export class BatchResetUserTrafficHandler implements ICommandHandler<
+    BatchResetUserTrafficCommand,
+    TResult<bigint[]>
+> {
     public readonly logger = new Logger(BatchResetUserTrafficHandler.name);
 
     constructor(private readonly usersRepository: UsersRepository) {}
 
-    async execute(command: BatchResetUserTrafficCommand) {
+    async execute(command: BatchResetUserTrafficCommand): Promise<TResult<bigint[]>> {
         try {
-            await this.usersRepository.resetUserTraffic(command.strategy);
+            const restoredActiveUserIds = await this.usersRepository.resetUserTraffic(
+                command.strategy,
+            );
 
-            return;
+            return ok(restoredActiveUserIds);
         } catch (error: unknown) {
             this.logger.error(error);
-            return;
+            return fail(ERRORS.RESET_USER_TRAFFIC_ERROR);
         }
     }
 }

@@ -7,9 +7,11 @@ export class UserTrafficEntity implements UserTraffic {
     public firstConnectedAt: Date | null;
     public onlineAt: Date | null;
     public lastConnectedNodeUuid: string | null;
+    public isBaseTrafficLimited: boolean = false;
 
     constructor(traffic: Partial<UserTraffic>) {
         Object.assign(this, traffic);
+        this.isBaseTrafficLimited = traffic.isBaseTrafficLimited ?? false;
         return this;
     }
 }
