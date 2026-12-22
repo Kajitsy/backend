@@ -87,8 +87,9 @@ model Users {
 model UserTraffic {
   id BigInt @id @map("id")
 
-  usedTrafficBytes         BigInt @default(0) @map("used_traffic_bytes")
-  lifetimeUsedTrafficBytes BigInt @default(0) @map("lifetime_used_traffic_bytes")
+  usedTrafficBytes             BigInt @default(0) @map("used_traffic_bytes")
+  lifetimeUsedTrafficBytes     BigInt @default(0) @map("lifetime_used_traffic_bytes")
+  baseLifetimeUsedTrafficBytes BigInt @default(0) @map("base_lifetime_used_traffic_bytes")
 
   onlineAt              DateTime? @map("online_at")
   lastConnectedNodeUuid String?   @map("last_connected_node_uuid") @db.Uuid

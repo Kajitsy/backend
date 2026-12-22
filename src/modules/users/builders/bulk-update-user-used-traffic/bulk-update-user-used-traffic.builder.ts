@@ -111,11 +111,12 @@ export class BulkUpdateUserUsedTrafficBuilder {
         updated_users AS (
           UPDATE "user_traffic" AS u
           SET
-            "used_traffic_bytes"          = u."used_traffic_bytes" + a."base_inc_used",
-            "lifetime_used_traffic_bytes" = u."lifetime_used_traffic_bytes" + a."total_inc_used",
-            "online_at"                   = NOW(),
-            "first_connected_at"          = COALESCE(u."first_connected_at", NOW()),
-            "last_connected_node_uuid"    = a."latest_node_uuid"
+            "used_traffic_bytes"               = u."used_traffic_bytes" + a."base_inc_used",
+            "lifetime_used_traffic_bytes"      = u."lifetime_used_traffic_bytes" + a."total_inc_used",
+            "base_lifetime_used_traffic_bytes" = u."base_lifetime_used_traffic_bytes" + a."base_inc_used",
+            "online_at"                        = NOW(),
+            "first_connected_at"               = COALESCE(u."first_connected_at", NOW()),
+            "last_connected_node_uuid"         = a."latest_node_uuid"
           FROM user_agg a
           JOIN locked_ut l ON l."id" = a."id"
           WHERE u."id" = a."id"

@@ -2,13 +2,25 @@ FROM alpine:3.19 AS frontend
 WORKDIR /opt/frontend
 
 ARG BRANCH=main
+# Override FRONTEND_URL with a fork release zip, e.g.:
+#   docker build --build-arg FRONTEND_URL=https://github.com/Kajitsy/frontend/releases/latest/download/remnawave-frontend.zip .
+# Or place a local frontend.zip (built from ../frontend/dist) in the build context before building:
+#   (cd ../frontend && npm run start:build && zip -qr ../backend/frontend.zip dist) && docker build .
 ARG FRONTEND_URL=https://github.com/remnawave/frontend/releases/latest/download/remnawave-frontend.zip
 ARG SINGBOX_SCHEMA_URL=https://github.com/BlackDuty/sing-box-schema/releases/download/v1.13.13/schema.json
 ARG MIHOMO_SCHEMA_URL=https://github.com/dongchengjie/meta-json-schema/releases/download/v1.19.29/meta-json-schema.json
 
+COPY package.json frontend.zip* ./
+
 RUN apk add --no-cache curl unzip ca-certificates \
-    && curl -L ${FRONTEND_URL} -o frontend.zip \
+    && rm -f package.json \
+    && if [ ! -f frontend.zip ]; then curl -L ${FRONTEND_URL} -o frontend.zip; fi \
     && unzip frontend.zip -d frontend_temp \
+    && if [ ! -d frontend_temp/dist ] && [ -f frontend_temp/index.html ]; then \
+         mkdir -p frontend_temp/dist \
+         && find frontend_temp -mindepth 1 -maxdepth 1 ! -name dist -exec mv {} frontend_temp/dist/ +; \
+       fi \
+    && mkdir -p frontend_temp/dist/assets \
     && curl -L https://validator.remna.dev/wasm_exec.js -o frontend_temp/dist/assets/wasm_exec.js \
     && curl -L https://validator.remna.dev/xray.schema.json -o frontend_temp/dist/assets/xray.schema.json \
     && curl -L https://validator.remna.dev/xray.schema.cn.json -o frontend_temp/dist/assets/xray.schema.cn.json \

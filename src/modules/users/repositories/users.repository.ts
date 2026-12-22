@@ -110,6 +110,9 @@ const USERS_FILTER_COLUMN_MAP = {
     'userTraffic.onlineAt': sql.ref('user_traffic.online_at'),
     'userTraffic.firstConnectedAt': sql.ref('user_traffic.first_connected_at'),
     'userTraffic.lifetimeUsedTrafficBytes': sql.ref('user_traffic.lifetime_used_traffic_bytes'),
+    'userTraffic.baseLifetimeUsedTrafficBytes': sql.ref(
+        'user_traffic.base_lifetime_used_traffic_bytes',
+    ),
     usedTrafficBytes: EFFECTIVE_USED_TRAFFIC_SQL,
     hwidDeviceLimit: sql.ref('users.hwid_device_limit'),
     trafficLimitBytes: EFFECTIVE_TRAFFIC_LIMIT_SQL,
@@ -150,6 +153,7 @@ export class UsersRepository {
                     create: {
                         usedTrafficBytes: 0,
                         lifetimeUsedTrafficBytes: 0,
+                        baseLifetimeUsedTrafficBytes: 0,
                     },
                 },
                 activeInternalSquads: {

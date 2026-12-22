@@ -43,6 +43,7 @@ export class GetFullUserResponseModel {
     public readonly userTraffic: {
         usedTrafficBytes: number;
         lifetimeUsedTrafficBytes: number;
+        baseLifetimeUsedTrafficBytes: number;
         onlineAt: Date | null;
         lastConnectedNodeUuid: string | null;
         firstConnectedAt: Date | null;
@@ -99,6 +100,7 @@ export class GetFullUserResponseModel {
         this.userTraffic = {
             usedTrafficBytes: Number(entity.userTraffic.usedTrafficBytes),
             lifetimeUsedTrafficBytes: Number(entity.userTraffic.lifetimeUsedTrafficBytes),
+            baseLifetimeUsedTrafficBytes: Number(entity.userTraffic.baseLifetimeUsedTrafficBytes),
             onlineAt: entity.userTraffic.onlineAt,
             lastConnectedNodeUuid: entity.userTraffic.lastConnectedNodeUuid,
             firstConnectedAt: entity.userTraffic.firstConnectedAt,

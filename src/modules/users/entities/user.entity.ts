@@ -31,6 +31,7 @@ export class UserEntity extends BaseUserEntity {
         this.userTraffic = new UserTrafficEntity({
             usedTrafficBytes: user.usedTrafficBytes,
             lifetimeUsedTrafficBytes: user.lifetimeUsedTrafficBytes,
+            baseLifetimeUsedTrafficBytes: user.baseLifetimeUsedTrafficBytes,
             firstConnectedAt: user.firstConnectedAt,
             onlineAt: user.onlineAt,
             lastConnectedNodeUuid: user.lastConnectedNodeUuid,
