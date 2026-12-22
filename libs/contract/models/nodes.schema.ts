@@ -4,6 +4,7 @@ import { ConfigProfileInboundsSchema } from './config-profile-inbounds.schema';
 import { PartialInfraProviderSchema } from './infra-provider.schema';
 import { NodeIpsSchema } from './node-ips.schema';
 import { NodeSystemSchema } from './node-system.schema';
+import { BaseTrafficLimitCategorySchema } from './traffic-limit-category.schema';
 
 export const NodesSchema = z.object({
     uuid: z.uuid(),
@@ -40,6 +41,8 @@ export const NodesSchema = z.object({
 
     providerUuid: z.nullable(z.uuid()),
     provider: z.nullable(PartialInfraProviderSchema),
+    trafficLimitCategoryUuid: z.nullable(z.uuid()),
+    trafficLimitCategory: z.nullable(BaseTrafficLimitCategorySchema),
     activePluginUuid: z.nullable(z.uuid()),
     system: z.nullable(NodeSystemSchema),
     versions: z.nullable(

@@ -15,6 +15,8 @@ export const USERS_ROUTES = {
         ENABLE: (userId: string) => `${userId}/${USERS_ACTIONS_ROUTE}/enable`,
         DISABLE: (userId: string) => `${userId}/${USERS_ACTIONS_ROUTE}/disable`,
         RESET_TRAFFIC: (userId: string) => `${userId}/${USERS_ACTIONS_ROUTE}/reset-traffic`,
+        RESET_TRAFFIC_LIMIT: (userId: string) =>
+            `${userId}/${USERS_ACTIONS_ROUTE}/reset-traffic-limit`,
         REVOKE_SUBSCRIPTION: (userId: string) => `${userId}/${USERS_ACTIONS_ROUTE}/revoke`,
         EXTEND_EXPIRATION_DATE: (userId: string) => `${userId}/${USERS_ACTIONS_ROUTE}/extend`,
     },

@@ -52,6 +52,7 @@ export namespace CreateNodeCommand {
         }),
 
         providerUuid: z.uuid().nullish(),
+        trafficLimitCategoryUuid: z.uuid().nullish(),
         tags: z.optional(
             z
                 .array(

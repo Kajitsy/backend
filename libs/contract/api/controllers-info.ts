@@ -46,6 +46,11 @@ export const CONTROLLERS_INFO = {
         description: 'Management of Node Integrations.',
         resource: 'node-integrations',
     },
+    TRAFFIC_LIMIT_CATEGORIES: {
+        tag: 'Traffic Limit Categories Controller',
+        description: 'Management of Traffic Limit Categories.',
+        resource: 'traffic-limit-categories',
+    },
     BANDWIDTH_STATS: {
         tag: 'Bandwidth Stats Controller',
         description: '',

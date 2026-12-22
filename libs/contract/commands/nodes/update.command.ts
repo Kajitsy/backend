@@ -54,6 +54,7 @@ export namespace UpdateNodeCommand {
             .optional(),
 
         providerUuid: z.uuid().nullish(),
+        trafficLimitCategoryUuid: z.uuid().nullish(),
         tags: z.optional(
             z
                 .array(

@@ -76,6 +76,7 @@ model Users {
   userMetas                      UserMeta[]
   torrentBlockerReports          TorrentBlockerReports[]
   traffic                        UserTraffic?
+  trafficLimits                  UserTrafficLimits[]
 
   externalSquad ExternalSquads? @relation(fields: [externalSquadUuid], references: [uuid], onDelete: SetNull)
 
@@ -92,7 +93,8 @@ model UserTraffic {
   onlineAt              DateTime? @map("online_at")
   lastConnectedNodeUuid String?   @map("last_connected_node_uuid") @db.Uuid
 
-  firstConnectedAt DateTime? @map("first_connected_at")
+  firstConnectedAt     DateTime? @map("first_connected_at")
+  isBaseTrafficLimited Boolean   @default(false) @map("is_base_traffic_limited")
 
   user              Users  @relation(fields: [id], references: [id], onDelete: Cascade)
   lastConnectedNode Nodes? @relation(fields: [lastConnectedNodeUuid], references: [uuid], onDelete: SetNull)
@@ -191,7 +193,8 @@ model Nodes {
   /// [NodeIps]
   ips                     Json    @default("[]") @map("ips")
 
-  providerUuid String? @map("provider_uuid") @db.Uuid
+  providerUuid             String? @map("provider_uuid") @db.Uuid
+  trafficLimitCategoryUuid String? @map("traffic_limit_category_uuid") @db.Uuid
 
   viewPosition Int      @default(autoincrement()) @map("view_position")
   countryCode  String   @default("XX") @map("country_code")
@@ -211,11 +214,13 @@ model Nodes {
   nodeMetas                    NodeMeta[]
   torrentBlockerReports        TorrentBlockerReports[]
 
-  activeConfigProfile ConfigProfiles? @relation(fields: [activeConfigProfileUuid], references: [uuid], onDelete: SetNull)
-  provider            InfraProviders? @relation(fields: [providerUuid], references: [uuid], onDelete: SetNull)
-  activePlugin        NodePlugin?     @relation(fields: [activePluginUuid], references: [uuid], onDelete: SetNull)
+  activeConfigProfile  ConfigProfiles?         @relation(fields: [activeConfigProfileUuid], references: [uuid], onDelete: SetNull)
+  provider             InfraProviders?         @relation(fields: [providerUuid], references: [uuid], onDelete: SetNull)
+  activePlugin         NodePlugin?             @relation(fields: [activePluginUuid], references: [uuid], onDelete: SetNull)
+  trafficLimitCategory TrafficLimitCategories? @relation(fields: [trafficLimitCategoryUuid], references: [uuid], onDelete: SetNull)
 
   @@index([id])
+  @@index([trafficLimitCategoryUuid])
   @@map("nodes")
 }
 
@@ -664,4 +669,45 @@ model TorrentBlockerReports {
   node Nodes @relation(fields: [nodeId], references: [id], onDelete: Cascade)
 
   @@map("torrent_blocker_reports")
+}
+
+model TrafficLimitCategories {
+  uuid        String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String  @unique @map("name") @db.VarChar(50)
+  description String? @map("description") @db.VarChar(255)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  nodes             Nodes[]
+  userTrafficLimits UserTrafficLimits[]
+
+  @@map("traffic_limit_categories")
+}
+
+model UserTrafficLimits {
+  uuid                     String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId                   BigInt    @map("user_id")
+  categoryUuid             String    @map("category_uuid") @db.Uuid
+  trafficLimitBytes        BigInt    @default(0) @map("traffic_limit_bytes")
+  usedTrafficBytes         BigInt    @default(0) @map("used_traffic_bytes")
+  lifetimeUsedTrafficBytes BigInt    @default(0) @map("lifetime_used_traffic_bytes")
+  /// @kyselyType('NO_RESET' | 'DAY' | 'WEEK' | 'MONTH' | 'MONTH_ROLLING')
+  trafficLimitStrategy     String    @default("NO_RESET") @map("traffic_limit_strategy")
+  lastTrafficResetAt       DateTime? @map("last_traffic_reset_at")
+  lastTriggeredThreshold   Int       @default(0) @map("last_triggered_threshold")
+  isLimited                Boolean   @default(false) @map("is_limited")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  user     Users                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category TrafficLimitCategories @relation(fields: [categoryUuid], references: [uuid], onDelete: Cascade)
+
+  @@unique([userId, categoryUuid])
+  @@index([userId])
+  @@index([categoryUuid])
+  @@index([categoryUuid, isLimited])
+  @@index([trafficLimitStrategy, isLimited])
+  @@map("user_traffic_limits")
 }

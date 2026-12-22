@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { REST_API, USERS_ROUTES } from '../../api';
 import { getEndpointDetails, RESET_PERIODS, USERS_STATUS } from '../../constants';
+import { UserTrafficLimitsInputArraySchema } from '../../models';
 import { UserResponseSchema } from './user.response';
 
 export namespace CreateUserCommand {
@@ -117,6 +118,9 @@ export namespace CreateUserCommand {
         externalSquadUuid: z
             .optional(z.nullable(z.uuid()))
             .describe('Optional. External squad UUID.'),
+        trafficLimits: UserTrafficLimitsInputArraySchema.optional().describe(
+            'Optional. Per-category traffic limits.',
+        ),
     });
 
     export const ResponseSchema = UserResponseSchema;

@@ -33,6 +33,7 @@ export namespace BulkNodesUpdateCommand {
                     .transform((n) => Number(n.toFixed(1))),
             ),
             providerUuid: z.uuid().nullish(),
+            trafficLimitCategoryUuid: z.uuid().nullish(),
             tags: z.optional(
                 z
                     .array(

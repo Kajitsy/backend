@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { REST_API, USERS_ROUTES } from '../../api';
 import { getEndpointDetails, RESET_PERIODS, USERS_STATUS } from '../../constants';
+import { UserTrafficLimitsInputArraySchema } from '../../models';
 import { UserResponseSchema } from './user.response';
 export namespace UpdateUserCommand {
     export const url = REST_API.USERS.UPDATE;
@@ -55,6 +56,9 @@ export namespace UpdateUserCommand {
             externalSquadUuid: z
                 .optional(z.nullable(z.uuid()))
                 .describe('Optional. External squad UUID.'),
+            trafficLimits: UserTrafficLimitsInputArraySchema.optional().describe(
+                'Optional. Per-category traffic limits.',
+            ),
         })
         .refine((d) => d.username ?? d.id, {
             error: 'At least one of username, id must be provided',

@@ -1294,4 +1294,44 @@ export const ERRORS = {
         message: 'Clone host error',
         httpCode: 500,
     },
+    TRAFFIC_LIMIT_CATEGORY_NOT_FOUND: {
+        code: 'A259',
+        message: 'Traffic limit category not found',
+        httpCode: 404,
+    },
+    TRAFFIC_LIMIT_CATEGORY_NAME_ALREADY_EXISTS: {
+        code: 'A260',
+        message: 'Traffic limit category name already exists',
+        httpCode: 400,
+    },
+    GET_ALL_TRAFFIC_LIMIT_CATEGORIES_ERROR: {
+        code: 'A261',
+        message: 'Get all traffic limit categories error',
+        httpCode: 500,
+    },
+    GET_TRAFFIC_LIMIT_CATEGORY_BY_UUID_ERROR: {
+        code: 'A262',
+        message: 'Get traffic limit category by UUID error',
+        httpCode: 500,
+    },
+    CREATE_TRAFFIC_LIMIT_CATEGORY_ERROR: {
+        code: 'A263',
+        message: 'Create traffic limit category error',
+        httpCode: 500,
+    },
+    UPDATE_TRAFFIC_LIMIT_CATEGORY_ERROR: {
+        code: 'A264',
+        message: 'Update traffic limit category error',
+        httpCode: 500,
+    },
+    DELETE_TRAFFIC_LIMIT_CATEGORY_ERROR: {
+        code: 'A265',
+        message: 'Delete traffic limit category error',
+        httpCode: 500,
+    },
+    USER_TRAFFIC_LIMIT_NOT_FOUND: {
+        code: 'A266',
+        message: 'User traffic limit not found',
+        httpCode: 404,
+    },
 } as const;

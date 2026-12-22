@@ -35,6 +35,8 @@ export * from './subscription-template.schema';
 export * from './tags.schema';
 export * from './tanstack-query';
 export * from './torrent-blocker-report.schema';
+export * from './traffic-limit-category.schema';
+export * from './user-traffic-limit.schema';
 export * from './users.schema';
 export * from './webhook';
 export * from './xray-json-advanced';
