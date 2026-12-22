@@ -2,31 +2,39 @@ FROM alpine:3.19 AS frontend
 WORKDIR /opt/frontend
 
 ARG BRANCH=main
-# Override FRONTEND_URL with a fork release zip, e.g.:
+ARG SINGBOX_SCHEMA_URL=https://github.com/BlackDuty/sing-box-schema/releases/download/v1.13.13/schema.json
+ARG MIHOMO_SCHEMA_URL=https://github.com/dongchengjie/meta-json-schema/releases/download/v1.19.29/meta-json-schema.json
+
+RUN apk add --no-cache curl unzip ca-certificates \
+    && mkdir -p /opt/assets \
+    && curl -fsSL https://validator.remna.dev/wasm_exec.js -o /opt/assets/wasm_exec.js \
+    && curl -fsSL https://validator.remna.dev/xray.schema.json -o /opt/assets/xray.schema.json \
+    && curl -fsSL https://validator.remna.dev/xray.schema.cn.json -o /opt/assets/xray.schema.cn.json \
+    && curl -fsSL "${SINGBOX_SCHEMA_URL}" -o /opt/assets/singbox.schema.json \
+    && curl -fsSL "${MIHOMO_SCHEMA_URL}" -o /opt/assets/mihomo.schema.json \
+    && curl -fsSL https://validator.remna.dev/main.wasm -o /opt/assets/main.wasm
+
+# Fork frontend repo (origin): https://github.com/Kajitsy/frontend
+# No GitHub release is currently published on Kajitsy/frontend (returns 404), so upstream is kept as the working default.
+# Override FRONTEND_URL once a fork release exists, e.g.:
 #   docker build --build-arg FRONTEND_URL=https://github.com/Kajitsy/frontend/releases/latest/download/remnawave-frontend.zip .
 # Or place a local frontend.zip (built from ../frontend/dist) in the build context before building:
 #   (cd ../frontend && npm run start:build && zip -qr ../backend/frontend.zip dist) && docker build .
 ARG FRONTEND_URL=https://github.com/remnawave/frontend/releases/latest/download/remnawave-frontend.zip
-ARG SINGBOX_SCHEMA_URL=https://github.com/BlackDuty/sing-box-schema/releases/download/v1.13.13/schema.json
-ARG MIHOMO_SCHEMA_URL=https://github.com/dongchengjie/meta-json-schema/releases/download/v1.19.29/meta-json-schema.json
 
-COPY package.json frontend.zip* ./
+# Anchor optional frontend.zip* copy with immutable LICENCE instead of package.json
+# so backend dependency changes do not bust the frontend layer cache.
+COPY LICENCE frontend.zip* ./
 
-RUN apk add --no-cache curl unzip ca-certificates \
-    && rm -f package.json \
-    && if [ ! -f frontend.zip ]; then curl -L ${FRONTEND_URL} -o frontend.zip; fi \
+RUN rm -f LICENCE \
+    && if [ ! -f frontend.zip ]; then curl -fsSL "${FRONTEND_URL}" -o frontend.zip; fi \
     && unzip frontend.zip -d frontend_temp \
     && if [ ! -d frontend_temp/dist ] && [ -f frontend_temp/index.html ]; then \
          mkdir -p frontend_temp/dist \
          && find frontend_temp -mindepth 1 -maxdepth 1 ! -name dist -exec mv {} frontend_temp/dist/ +; \
        fi \
     && mkdir -p frontend_temp/dist/assets \
-    && curl -L https://validator.remna.dev/wasm_exec.js -o frontend_temp/dist/assets/wasm_exec.js \
-    && curl -L https://validator.remna.dev/xray.schema.json -o frontend_temp/dist/assets/xray.schema.json \
-    && curl -L https://validator.remna.dev/xray.schema.cn.json -o frontend_temp/dist/assets/xray.schema.cn.json \
-    && curl -L ${SINGBOX_SCHEMA_URL} -o frontend_temp/dist/assets/singbox.schema.json \
-    && curl -L ${MIHOMO_SCHEMA_URL} -o frontend_temp/dist/assets/mihomo.schema.json \
-    && curl -L https://validator.remna.dev/main.wasm -o frontend_temp/dist/assets/main.wasm
+    && cp -a /opt/assets/. frontend_temp/dist/assets/
 
 FROM node:24.22-trixie-slim AS backend-build
 WORKDIR /opt/app
