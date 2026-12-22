@@ -37,6 +37,7 @@ import { GetFullUserResponseModel } from '@modules/users/models';
 import { GetUserByUniqueFieldQuery } from '@modules/users/queries/get-user-by-unique-field';
 import { GetUserSubpageConfigQuery } from '@modules/users/queries/get-user-subpage-config';
 import { GetUsersWithPaginationQuery } from '@modules/users/queries/get-users-with-pagination';
+import { getEffectiveUserTraffic } from '@modules/users/utils/effective-traffic-limit.util';
 
 import { UsersQueuesService } from '@queue/_users/users-queues.service';
 
@@ -424,13 +425,15 @@ export class SubscriptionService {
                 matchedResponseType: 'RAW',
             });
 
+            const effective = getEffectiveUserTraffic(user);
+
             return ok(
                 new RawSubscriptionWithHostsResponse({
                     user: new GetFullUserResponseModel(user, this.subPublicDomain),
                     convertedUserInfo: {
                         daysLeft: dayjs(user.expireAt).diff(dayjs(), 'day'),
-                        trafficUsed: prettyBytesUtil(user.userTraffic.usedTrafficBytes),
-                        trafficLimit: prettyBytesUtil(user.trafficLimitBytes),
+                        trafficUsed: prettyBytesUtil(effective.usedTrafficBytes),
+                        trafficLimit: prettyBytesUtil(effective.trafficLimitBytes),
                         lifetimeTrafficUsed: prettyBytesUtil(
                             user.userTraffic.lifetimeUsedTrafficBytes,
                         ),
@@ -537,22 +540,37 @@ export class SubscriptionService {
         links: string[],
         ssConfLinks: Record<string, string>,
     ): Promise<SubscriptionRawResponse> {
+        const effective = getEffectiveUserTraffic(user);
+
         return new SubscriptionRawResponse({
             isFound: true,
             user: {
                 shortUuid: user.shortUuid,
                 daysLeft: dayjs(user.expireAt).diff(dayjs(), 'day'),
-                trafficUsed: prettyBytesUtil(user.userTraffic.usedTrafficBytes),
-                trafficLimit: prettyBytesUtil(user.trafficLimitBytes),
+                trafficUsed: prettyBytesUtil(effective.usedTrafficBytes),
+                trafficLimit: prettyBytesUtil(effective.trafficLimitBytes),
                 lifetimeTrafficUsed: prettyBytesUtil(user.userTraffic.lifetimeUsedTrafficBytes),
                 lifetimeTrafficUsedBytes: user.userTraffic.lifetimeUsedTrafficBytes.toString(),
-                trafficLimitBytes: user.trafficLimitBytes.toString(),
-                trafficUsedBytes: user.userTraffic.usedTrafficBytes.toString(),
+                trafficLimitBytes: effective.trafficLimitBytes.toString(),
+                trafficUsedBytes: effective.usedTrafficBytes.toString(),
                 username: user.username,
                 expiresAt: user.expireAt,
                 isActive: user.status === USERS_STATUS.ACTIVE,
                 userStatus: user.status,
                 trafficLimitStrategy: user.trafficLimitStrategy,
+                ...(user.trafficLimits.length > 0
+                    ? {
+                          trafficLimits: user.trafficLimits.map((l) => ({
+                              categoryName: l.categoryName,
+                              trafficLimit: prettyBytesUtil(l.trafficLimitBytes),
+                              trafficUsed: prettyBytesUtil(l.usedTrafficBytes),
+                              trafficLimitBytes: l.trafficLimitBytes.toString(),
+                              trafficUsedBytes: l.usedTrafficBytes.toString(),
+                              trafficLimitStrategy: l.trafficLimitStrategy,
+                              isLimited: l.isLimited,
+                          })),
+                      }
+                    : {}),
             },
             links,
             ssConfLinks,

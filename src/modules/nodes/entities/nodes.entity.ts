@@ -4,6 +4,7 @@ import { TNodeIps } from '@libs/contracts/models';
 
 import { ConfigProfileInboundEntity } from '@modules/config-profiles/entities';
 import { InfraProviderEntity } from '@modules/infra-billing/entities';
+import { BaseTrafficLimitCategoryEntity } from '@modules/traffic-limit-categories/entities/traffic-limit-category.entity';
 
 import { INodesWithResolvedInbounds } from '../repositories/nodes.repository';
 
@@ -41,6 +42,8 @@ export class NodesEntity implements Nodes {
 
     public providerUuid: string | null;
     public provider: InfraProviderEntity | null;
+    public trafficLimitCategoryUuid: string | null = null;
+    public trafficLimitCategory: BaseTrafficLimitCategoryEntity | null = null;
     public activePluginUuid: string | null;
     public note: string | null;
 
@@ -57,6 +60,18 @@ export class NodesEntity implements Nodes {
 
         if (node.provider) {
             this.provider = new InfraProviderEntity(node.provider);
+        }
+
+        this.trafficLimitCategoryUuid = node.trafficLimitCategoryUuid ?? null;
+
+        if (node.trafficLimitCategory) {
+            this.trafficLimitCategory = new BaseTrafficLimitCategoryEntity({
+                uuid: node.trafficLimitCategory.uuid,
+                name: node.trafficLimitCategory.name,
+                description: node.trafficLimitCategory.description,
+            });
+        } else {
+            this.trafficLimitCategory = null;
         }
 
         return this;

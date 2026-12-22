@@ -18,7 +18,9 @@ export class RemoveUsersFromNodeHandler implements IEventHandler<RemoveUsersFrom
     ) {}
     async handle(event: RemoveUsersFromNodeEvent) {
         try {
-            const nodes = await this.nodesRepository.findConnectedNodesWithoutInbounds();
+            const nodes = await this.nodesRepository.findConnectedNodesWithoutInbounds(
+                event.nodeFilter,
+            );
 
             if (nodes.length === 0 || event.users.length === 0) {
                 return;

@@ -3,14 +3,18 @@ import dayjs from 'dayjs';
 
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
-import { CommandBus, QueryBus } from '@nestjs/cqrs';
+import { CommandBus, EventBus, QueryBus } from '@nestjs/cqrs';
 
 import { TypedConfigService } from '@common/config/app-config';
 import { TResult } from '@common/types';
 import { EVENTS } from '@libs/contracts/constants/events/events';
 
+import { RemoveUsersFromNodeEvent } from '@modules/nodes/events/remove-users-from-node';
 import { TriggerThresholdNotificationCommand } from '@modules/users/commands/trigger-threshold-notification';
-import { UpdateExceededTrafficUsersCommand } from '@modules/users/commands/update-exceeded-users';
+import {
+    IUpdateExceededTrafficUsersResult,
+    UpdateExceededTrafficUsersCommand,
+} from '@modules/users/commands/update-exceeded-users';
 import { UpdateExpiredUsersCommand } from '@modules/users/commands/update-expired-users';
 import { GetNotConnectedUsersQuery } from '@modules/users/queries/get-not-connected-users';
 
@@ -29,6 +33,7 @@ export class UsersWatchdogQueueProcessor extends WorkerHost {
     constructor(
         private readonly queryBus: QueryBus,
         private readonly commandBus: CommandBus,
+        private readonly eventBus: EventBus,
         private readonly nodesQueuesService: NodesQueuesService,
         private readonly configService: TypedConfigService,
         private readonly usersQueuesService: UsersQueuesService,
@@ -99,13 +104,18 @@ export class UsersWatchdogQueueProcessor extends WorkerHost {
                 return;
             }
 
-            const { response: users } = updateExceededTrafficUsersResult;
+            const { globallyLimitedUsers, newlyLimitedCategories, newlyLimitedBaseUsers } =
+                updateExceededTrafficUsersResult.response;
 
-            if (users.length === 0) {
+            if (
+                globallyLimitedUsers.length === 0 &&
+                newlyLimitedCategories.length === 0 &&
+                newlyLimitedBaseUsers.length === 0
+            ) {
                 return;
             }
 
-            if (users.length >= 10_000) {
+            if (globallyLimitedUsers.length >= 10_000) {
                 this.logger.log(
                     'More than 10,000 exceeded traffic usage users found, skipping webhook/telegram events.',
                 );
@@ -117,14 +127,87 @@ export class UsersWatchdogQueueProcessor extends WorkerHost {
                 return;
             }
 
-            this.logger.log(
-                `Job ${job.name} has found ${users.length} exceeded traffic usage users.`,
+            if (globallyLimitedUsers.length > 0) {
+                this.logger.log(
+                    `Job ${job.name} has found ${globallyLimitedUsers.length} exceeded traffic usage users.`,
+                );
+
+                await this.usersQueuesService.fireUserEventBulk({
+                    users: globallyLimitedUsers,
+                    userEvent: EVENTS.USER.LIMITED,
+                });
+            }
+
+            const globallyLimitedIds = new Set(globallyLimitedUsers.map((u) => u.id));
+            const partiallyLimitedCategories = newlyLimitedCategories.filter(
+                (c) => !globallyLimitedIds.has(c.userId),
+            );
+            const partiallyLimitedBaseUsers = newlyLimitedBaseUsers.filter(
+                (u) => !globallyLimitedIds.has(u.userId),
             );
 
-            await this.usersQueuesService.fireUserEventBulk({
-                users,
-                userEvent: EVENTS.USER.LIMITED,
-            });
+            if (partiallyLimitedCategories.length === 0 && partiallyLimitedBaseUsers.length === 0) {
+                return;
+            }
+
+            if (partiallyLimitedCategories.length + partiallyLimitedBaseUsers.length >= 10_000) {
+                this.logger.log(
+                    'More than 10,000 partially limited traffic usage entries found, restarting all nodes.',
+                );
+
+                await this.nodesQueuesService.startAllNodes({
+                    emitter: job.name,
+                });
+
+                return;
+            }
+
+            const byCategory = new Map<
+                string,
+                { userId: bigint; vlessUuid: string; categoryUuid: string }[]
+            >();
+
+            for (const entry of partiallyLimitedCategories) {
+                const group = byCategory.get(entry.categoryUuid);
+                if (group) {
+                    group.push(entry);
+                } else {
+                    byCategory.set(entry.categoryUuid, [entry]);
+                }
+            }
+
+            for (const [categoryUuid, groupUsers] of byCategory.entries()) {
+                await this.eventBus.publish(
+                    new RemoveUsersFromNodeEvent(
+                        groupUsers.map((u) => ({ id: u.userId, vlessUuid: u.vlessUuid })),
+                        { onlyCategoryUuid: categoryUuid },
+                    ),
+                );
+            }
+
+            const byAssignedCategories = new Map<
+                string,
+                { userId: bigint; vlessUuid: string; assignedCategoryUuids: string[] }[]
+            >();
+
+            for (const entry of partiallyLimitedBaseUsers) {
+                const key = [...entry.assignedCategoryUuids].sort().join(',');
+                const group = byAssignedCategories.get(key);
+                if (group) {
+                    group.push(entry);
+                } else {
+                    byAssignedCategories.set(key, [entry]);
+                }
+            }
+
+            for (const groupUsers of byAssignedCategories.values()) {
+                await this.eventBus.publish(
+                    new RemoveUsersFromNodeEvent(
+                        groupUsers.map((u) => ({ id: u.userId, vlessUuid: u.vlessUuid })),
+                        { excludeCategoryUuids: groupUsers[0].assignedCategoryUuids },
+                    ),
+                );
+            }
 
             return;
         } catch (error) {
@@ -259,10 +342,12 @@ export class UsersWatchdogQueueProcessor extends WorkerHost {
         );
     }
 
-    private async updateExceededTrafficUsers(): Promise<TResult<{ id: bigint }[]>> {
+    private async updateExceededTrafficUsers(): Promise<
+        TResult<IUpdateExceededTrafficUsersResult>
+    > {
         return this.commandBus.execute<
             UpdateExceededTrafficUsersCommand,
-            TResult<{ id: bigint }[]>
+            TResult<IUpdateExceededTrafficUsersResult>
         >(new UpdateExceededTrafficUsersCommand());
     }
 

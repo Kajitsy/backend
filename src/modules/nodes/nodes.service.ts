@@ -55,6 +55,7 @@ export class NodesService {
                 consumptionMultiplier: mapDefined(nodeData.consumptionMultiplier, toNano),
                 nodeConsumptionMultiplier: mapDefined(nodeData.nodeConsumptionMultiplier, toNano),
                 activeConfigProfileUuid: configProfile.activeConfigProfileUuid,
+                trafficLimitCategoryUuid: nodeData.trafficLimitCategoryUuid ?? null,
             });
 
             const result = await this.nodesRepository.create(nodeEntity);
@@ -112,6 +113,14 @@ export class NodesService {
                 if (fields.includes('address')) {
                     return fail(ERRORS.NODE_ADDRESS_ALREADY_EXISTS);
                 }
+            }
+            if (
+                this.isTrafficLimitCategoryForeignKeyError(
+                    error,
+                    Boolean(body.trafficLimitCategoryUuid),
+                )
+            ) {
+                return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
             }
             this.logger.error(error);
             return fail(ERRORS.CREATE_NODE_ERROR);
@@ -289,6 +298,9 @@ export class NodesService {
                 consumptionMultiplier: mapDefined(nodeData.consumptionMultiplier, toNano),
                 nodeConsumptionMultiplier: mapDefined(nodeData.nodeConsumptionMultiplier, toNano),
                 activeConfigProfileUuid: configProfile?.activeConfigProfileUuid,
+                ...(nodeData.trafficLimitCategoryUuid !== undefined
+                    ? { trafficLimitCategoryUuid: nodeData.trafficLimitCategoryUuid }
+                    : {}),
             });
 
             if (!result) {
@@ -303,6 +315,7 @@ export class NodesService {
                     nodeData.port,
                     nodeData.address,
                     nodeData.activePluginUuid,
+                    nodeData.trafficLimitCategoryUuid,
                     configProfile,
                 )
             ) {
@@ -337,6 +350,14 @@ export class NodesService {
                 if (fields.includes('address')) {
                     return fail(ERRORS.NODE_ADDRESS_ALREADY_EXISTS);
                 }
+            }
+            if (
+                this.isTrafficLimitCategoryForeignKeyError(
+                    error,
+                    Boolean(body.trafficLimitCategoryUuid),
+                )
+            ) {
+                return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
             }
             this.logger.error(error);
             return fail(ERRORS.UPDATE_NODE_ERROR);
@@ -568,6 +589,7 @@ export class NodesService {
                 consumptionMultiplier: mapDefined(fields.consumptionMultiplier, toNano),
                 nodeConsumptionMultiplier: mapDefined(fields.nodeConsumptionMultiplier, toNano),
                 providerUuid: fields.providerUuid,
+                trafficLimitCategoryUuid: fields.trafficLimitCategoryUuid,
                 tags: fields.tags,
                 activePluginUuid: fields.activePluginUuid,
                 integrationUuids: fields.integrationUuids,
@@ -582,22 +604,50 @@ export class NodesService {
                 );
             }
 
-            if (fieldsToUpdate.integrationUuids !== undefined) {
+            if (
+                fieldsToUpdate.integrationUuids !== undefined ||
+                fieldsToUpdate.trafficLimitCategoryUuid !== undefined
+            ) {
                 const profileUuids = await this.nodesRepository.getProfileUuidsByNodeUuids(uuids);
 
                 for (const profileUuid of profileUuids) {
                     await this.nodesQueuesService.startAllNodesByProfile({
                         profileUuid,
                         emitter: 'bulkNodesUpdate',
-                        force: true,
+                        force: fieldsToUpdate.integrationUuids !== undefined,
                     });
                 }
             }
 
             return ok(true);
         } catch (error) {
+            if (
+                this.isTrafficLimitCategoryForeignKeyError(
+                    error,
+                    Boolean(body.fields.trafficLimitCategoryUuid),
+                )
+            ) {
+                return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
+            }
             this.logger.error(error);
             return fail(ERRORS.INTERNAL_SERVER_ERROR);
         }
+    }
+
+    private isTrafficLimitCategoryForeignKeyError(
+        error: unknown,
+        hasTrafficLimitCategoryUuid: boolean,
+    ): boolean {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2003') {
+            return false;
+        }
+
+        const fieldName = String(error.meta?.field_name ?? '');
+
+        return (
+            fieldName.includes('traffic_limit_category') ||
+            fieldName.includes('trafficLimitCategory') ||
+            (!fieldName && hasTrafficLimitCategoryUuid)
+        );
     }
 }

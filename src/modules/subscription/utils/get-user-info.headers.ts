@@ -1,8 +1,10 @@
 import dayjs from 'dayjs';
 
-import { getNextTrafficResetAt } from '@common/utils';
-
 import { UserEntity } from '@modules/users/entities';
+import {
+    getEffectiveNextTrafficResetAt,
+    getEffectiveUserTraffic,
+} from '@modules/users/utils/effective-traffic-limit.util';
 
 interface SubscriptionUserInfo {
     download: number;
@@ -12,17 +14,19 @@ interface SubscriptionUserInfo {
 }
 
 export function getSubscriptionUserInfo(user: UserEntity): SubscriptionUserInfo {
+    const effective = getEffectiveUserTraffic(user);
+
     return {
         upload: 0,
-        download: Number(user.userTraffic.usedTrafficBytes),
-        total: Number(user.trafficLimitBytes),
+        download: Number(effective.usedTrafficBytes),
+        total: Number(effective.trafficLimitBytes),
         // TODO: remove after XTLS Standards published
         expire: user.expireAt.getFullYear() !== 2099 ? dayjs(user.expireAt).unix() : 0,
     };
 }
 
 export function getSubscriptionRefillDate(user: UserEntity): string | undefined {
-    const nextResetAt = getNextTrafficResetAt(user.trafficLimitStrategy, user.createdAt);
+    const nextResetAt = getEffectiveNextTrafficResetAt(user);
 
     return nextResetAt ? dayjs(nextResetAt).unix().toString() : undefined;
 }

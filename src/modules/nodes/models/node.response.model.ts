@@ -41,6 +41,12 @@ export class NodeResponseModel {
     };
     public providerUuid: string | null;
     public provider: InfraProviderEntity | null;
+    public trafficLimitCategoryUuid: string | null;
+    public trafficLimitCategory: {
+        uuid: string;
+        name: string;
+        description: string | null;
+    } | null;
     public activePluginUuid: string | null;
 
     public xrayUptime: number;
@@ -84,6 +90,14 @@ export class NodeResponseModel {
 
         this.providerUuid = data.providerUuid;
         this.provider = data.provider;
+        this.trafficLimitCategoryUuid = data.trafficLimitCategoryUuid ?? null;
+        this.trafficLimitCategory = data.trafficLimitCategory
+            ? {
+                  uuid: data.trafficLimitCategory.uuid,
+                  name: data.trafficLimitCategory.name,
+                  description: data.trafficLimitCategory.description,
+              }
+            : null;
         this.activePluginUuid = data.activePluginUuid;
 
         this.system = hotCache.system;

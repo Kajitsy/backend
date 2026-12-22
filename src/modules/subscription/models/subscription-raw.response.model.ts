@@ -16,6 +16,15 @@ export class SubscriptionRawResponse {
         username: string;
         userStatus: TUsersStatus;
         trafficLimitStrategy: TResetPeriods;
+        trafficLimits?: {
+            categoryName: string;
+            trafficLimit: string;
+            trafficUsed: string;
+            trafficLimitBytes: string;
+            trafficUsedBytes: string;
+            trafficLimitStrategy: TResetPeriods;
+            isLimited: boolean;
+        }[];
     };
     public links: string[];
     public ssConfLinks: Record<string, string>;

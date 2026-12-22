@@ -40,6 +40,7 @@ const entityToModel = (entity: NodesEntity): Nodes => {
 
         activeConfigProfileUuid: entity.activeConfigProfileUuid,
         providerUuid: entity.providerUuid,
+        trafficLimitCategoryUuid: entity.trafficLimitCategoryUuid,
         activePluginUuid: entity.activePluginUuid,
         note: entity.note,
     };

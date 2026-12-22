@@ -13,6 +13,7 @@ import { getVlessFlowFromDbInbound } from '@common/utils/flow/get-vless-flow';
 
 import { ConfigProfileInboundEntity } from '@modules/config-profiles/entities/config-profile-inbound.entity';
 import { GetUserWithResolvedInboundsQuery } from '@modules/users/queries/get-user-with-resolved-inbounds';
+import { isUserEligibleForNode } from '@modules/users/utils/effective-traffic-limit.util';
 
 import { NodesQueuesService } from '@queue/_nodes';
 
@@ -109,14 +110,21 @@ export class AddUserToNodeHandler implements IEventHandler<AddUserToNodeEvent> {
                     continue;
                 }
 
+                const isEligible = isUserEligibleForNode(
+                    userEntity.response,
+                    node.trafficLimitCategoryUuid,
+                );
+
                 const activeTags = new Set(node.activeInbounds.map((inbound) => inbound.tag));
 
                 const filteredData = {
                     ...userData,
-                    data: userData.data.filter((item) => activeTags.has(item.tag)),
+                    data: isEligible
+                        ? userData.data.filter((item) => activeTags.has(item.tag))
+                        : [],
                 };
 
-                if (filteredData.data.length === 0) {
+                if (!isEligible || filteredData.data.length === 0) {
                     await this.nodesQueuesService.removeUserFromNode({
                         data: {
                             username: id.toString(),

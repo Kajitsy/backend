@@ -2,13 +2,14 @@ import { Job } from 'bullmq';
 
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger, Scope } from '@nestjs/common';
-import { CommandBus } from '@nestjs/cqrs';
+import { CommandBus, EventBus } from '@nestjs/cqrs';
 
 import { formatExecutionTime, getTime } from '@common/utils/get-elapsed-time';
 import { throttleQueues } from '@common/utils/throttle-queue.util';
 import { RESET_PERIODS, TResetPeriods } from '@libs/contracts/constants';
 import { EVENTS } from '@libs/contracts/constants/events/events';
 
+import { AddUsersToNodeEvent } from '@modules/nodes/events/add-users-to-node';
 import { BatchResetLimitedUsersTrafficCommand } from '@modules/users/commands/batch-reset-limited-users-traffic';
 import { BatchResetUserTrafficCommand } from '@modules/users/commands/batch-reset-user-traffic';
 
@@ -33,6 +34,7 @@ export class ResetUserTrafficQueueProcessor extends WorkerHost {
 
     constructor(
         private readonly commandBus: CommandBus,
+        private readonly eventBus: EventBus,
 
         private readonly nodesQueuesService: NodesQueuesService,
         private readonly usersQueuesService: UsersQueuesService,
@@ -74,23 +76,25 @@ export class ResetUserTrafficQueueProcessor extends WorkerHost {
 
     private async handleResetUserTraffic(job: Job, strategy: TResetPeriods) {
         try {
-            await this.commandBus.execute(new BatchResetUserTrafficCommand(strategy));
+            const resetActiveResult = await this.commandBus.execute(
+                new BatchResetUserTrafficCommand(strategy),
+            );
+
+            const restoredActiveUserIds = resetActiveResult.isOk ? resetActiveResult.response : [];
 
             const updatedUsersResult = await this.commandBus.execute(
                 new BatchResetLimitedUsersTrafficCommand(strategy),
             );
 
-            if (!updatedUsersResult.isOk) {
+            const reactivatedLimitedUsers = updatedUsersResult.isOk
+                ? updatedUsersResult.response
+                : [];
+
+            if (restoredActiveUserIds.length === 0 && reactivatedLimitedUsers.length === 0) {
                 return;
             }
 
-            const updatedUsers = updatedUsersResult.response;
-
-            if (updatedUsers.length === 0) {
-                return;
-            }
-
-            if (updatedUsers.length >= 10_000) {
+            if (restoredActiveUserIds.length + reactivatedLimitedUsers.length >= 10_000) {
                 this.logger.log(
                     `Job ${job.name} has found more than 10,000 users, skipping webhook/telegram events. Restarting all nodes.`,
                 );
@@ -102,18 +106,31 @@ export class ResetUserTrafficQueueProcessor extends WorkerHost {
                 return;
             }
 
-            this.logger.log(`Job ${job.name} has found ${updatedUsers.length} users.`);
+            if (restoredActiveUserIds.length > 0) {
+                this.logger.log(
+                    `Job ${job.name} restored ${restoredActiveUserIds.length} active user(s) with exhausted limits.`,
+                );
 
-            await this.usersQueuesService.fireUserEventBulk({
-                users: updatedUsers,
-                userEvent: EVENTS.USER.ENABLED,
-            });
+                for (let i = 0; i < restoredActiveUserIds.length; i += 1000) {
+                    const chunk = restoredActiveUserIds.slice(i, i + 1000);
+                    await this.eventBus.publish(new AddUsersToNodeEvent(chunk));
+                }
+            }
+
+            if (reactivatedLimitedUsers.length > 0) {
+                this.logger.log(
+                    `Job ${job.name} has found ${reactivatedLimitedUsers.length} users.`,
+                );
+
+                await this.usersQueuesService.fireUserEventBulk({
+                    users: reactivatedLimitedUsers,
+                    userEvent: EVENTS.USER.ENABLED,
+                });
+            }
 
             return;
         } catch (error) {
-            this.logger.error(
-                `Error handling "${USERS_JOB_NAMES.RESET_DAILY_USER_TRAFFIC}" job: ${error}`,
-            );
+            this.logger.error(`Error handling "${job.name}" job: ${error}`);
         }
     }
 

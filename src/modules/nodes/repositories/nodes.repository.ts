@@ -17,6 +17,11 @@ import { NodesConverter } from '../nodes.converter';
 import { IGetEnabledNodesPartialResponse } from '../queries/get-enabled-nodes-partial/get-enabled-nodes-partial.query';
 import { IGetOnlineNodesPartialResponse } from '../queries/get-online-nodes';
 
+export interface INodeRemovalFilter {
+    onlyCategoryUuid?: string;
+    excludeCategoryUuids?: string[];
+}
+
 export type INodesWithResolvedInbounds = Prisma.NodesGetPayload<{
     include: {
         configProfileInboundsToNodes: {
@@ -25,6 +30,7 @@ export type INodesWithResolvedInbounds = Prisma.NodesGetPayload<{
             };
         };
         provider: true;
+        trafficLimitCategory: true;
     };
 }>;
 
@@ -35,6 +41,7 @@ const INCLUDE_RESOLVED_INBOUNDS = {
         },
     },
     provider: true,
+    trafficLimitCategory: true,
 } as const;
 
 @Injectable()
@@ -121,30 +128,46 @@ export class NodesRepository implements ICrud<NodesEntity> {
         }));
     }
 
-    public async findConnectedNodesWithoutInbounds(): Promise<
+    public async findConnectedNodesWithoutInbounds(filter?: INodeRemovalFilter): Promise<
         {
             uuid: string;
+            trafficLimitCategoryUuid: string | null;
             connectionOpts: INodeConnectionOpts;
         }[]
     > {
+        const where: Prisma.NodesWhereInput = {
+            isConnected: true,
+            isDisabled: false,
+            activeConfigProfileUuid: {
+                not: null,
+            },
+        };
+
+        if (filter?.onlyCategoryUuid) {
+            where.trafficLimitCategoryUuid = filter.onlyCategoryUuid;
+        }
+
+        if (filter?.excludeCategoryUuids && filter.excludeCategoryUuids.length > 0) {
+            where.OR = [
+                { trafficLimitCategoryUuid: null },
+                { trafficLimitCategoryUuid: { notIn: filter.excludeCategoryUuids } },
+            ];
+        }
+
         const result = await this.prisma.tx.nodes.findMany({
             select: {
                 uuid: true,
                 address: true,
                 port: true,
                 proxyUrl: true,
+                trafficLimitCategoryUuid: true,
             },
-            where: {
-                isConnected: true,
-                isDisabled: false,
-                activeConfigProfileUuid: {
-                    not: null,
-                },
-            },
+            where,
         });
 
         return result.map((value) => ({
             uuid: value.uuid,
+            trafficLimitCategoryUuid: value.trafficLimitCategoryUuid,
             connectionOpts: {
                 address: value.address,
                 port: value.port,
@@ -181,7 +204,7 @@ export class NodesRepository implements ICrud<NodesEntity> {
 
     public async update({ uuid, ...data }: Partial<NodesEntity>): Promise<NodesEntity> {
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
-        const { provider, activeInbounds, ...prismaData } = data;
+        const { provider, activeInbounds, trafficLimitCategory, ...prismaData } = data;
 
         const result = await this.prisma.tx.nodes.update({
             where: { uuid },
@@ -436,13 +459,16 @@ export class NodesRepository implements ICrud<NodesEntity> {
     }
 
     public async updateMany(uuids: string[], fields: Partial<NodesEntity>): Promise<boolean> {
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        const { provider, activeInbounds, trafficLimitCategory, ...prismaData } = fields;
+
         const result = await this.prisma.tx.nodes.updateMany({
             where: {
                 uuid: {
                     in: uuids,
                 },
             },
-            data: fields,
+            data: prismaData,
         });
 
         return !!result;

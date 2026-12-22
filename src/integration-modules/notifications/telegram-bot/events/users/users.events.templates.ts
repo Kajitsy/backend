@@ -5,6 +5,8 @@ import { EVENTS, TUserEvents } from '@libs/contracts/constants';
 
 import { UserEvent } from '@integration-modules/notifications/interfaces';
 
+import { getEffectiveUserTraffic } from '@modules/users/utils/effective-traffic-limit.util';
+
 export type UsersEventsTemplate = (event: UserEvent) => string | null;
 
 const separator = '➖➖➖➖➖➖➖➖➖';
@@ -13,10 +15,28 @@ const userHeader = (emoji: string, tag: string) => `${emoji} <b>#${tag}</b>\n${s
 
 const userBasicInfo = (e: UserEvent) => `<b>Username:</b> <code>${e.user.username}</code>`;
 
-const userFullInfo = (e: UserEvent) => `${userBasicInfo(e)}
-<b>Traffic limit:</b> <code>${prettyBytesUtil(e.user.trafficLimitBytes)}</code>
+const trafficLimitsBreakdown = (e: UserEvent, includeUsage: boolean = false): string => {
+    if (e.user.trafficLimits.length === 0) {
+        return '';
+    }
+
+    const parts = e.user.trafficLimits.map((limit) =>
+        includeUsage
+            ? `${limit.categoryName}: ${prettyBytesUtil(limit.usedTrafficBytes)} / ${prettyBytesUtil(limit.trafficLimitBytes)}`
+            : `${limit.categoryName}: ${prettyBytesUtil(limit.trafficLimitBytes)}`,
+    );
+
+    return `\n<b>Categories:</b> <code>${parts.join(', ')}</code>`;
+};
+
+const userFullInfo = (e: UserEvent) => {
+    const effective = getEffectiveUserTraffic(e.user);
+
+    return `${userBasicInfo(e)}
+<b>Traffic limit:</b> <code>${prettyBytesUtil(effective.trafficLimitBytes)}</code>${trafficLimitsBreakdown(e)}
 <b>Valid until:</b> <code>${dayjs(e.user.expireAt).format('DD.MM.YYYY HH:mm')} UTC</code>
 <b>Sub:</b> <code>${e.user.shortUuid}</code>`;
+};
 
 const includeInternalSquadsInfo = (e: UserEvent) => {
     if (e.user.activeInternalSquads.length > 0) {
@@ -61,10 +81,13 @@ ${userBasicInfo(e)}`,
 ${userHeader("<tg-emoji emoji-id='5382194935057372936'>⏱️</tg-emoji>", 'expired')}
 ${userBasicInfo(e)}`,
 
-    [EVENTS.USER.TRAFFIC_RESET]: (e) => `
+    [EVENTS.USER.TRAFFIC_RESET]: (e) => {
+        const effective = getEffectiveUserTraffic(e.user);
+        return `
 ${userHeader("<tg-emoji emoji-id='5264727218734524899'>🔄</tg-emoji>", 'traffic_reset')}
 ${userBasicInfo(e)}
-<b>Traffic:</b> <code>${prettyBytesUtil(e.user.userTraffic.usedTrafficBytes)}</code>`,
+<b>Traffic:</b> <code>${prettyBytesUtil(effective.usedTrafficBytes)}</code>${trafficLimitsBreakdown(e, true)}`;
+    },
 
     [EVENTS.USER.FIRST_CONNECTED]: (e) => `
 ${userHeader("<tg-emoji emoji-id='5379999674193172777'>🔭</tg-emoji>", 'first_connected')}
@@ -84,11 +107,12 @@ ${userBasicInfo(e)}`;
 
     [EVENTS.USER.BANDWIDTH_USAGE_THRESHOLD_REACHED]: (e) => {
         if (e.skipTelegramNotification) return null;
+        const effective = getEffectiveUserTraffic(e.user);
         return `
 ${userHeader("<tg-emoji emoji-id='5447644880824181073'>⚠️</tg-emoji>", 'bandwidth_usage_threshold_reached')}
 ${userBasicInfo(e)}
-<b>Traffic:</b> <code>${prettyBytesUtil(e.user.userTraffic.usedTrafficBytes)}</code>
-<b>Limit:</b> <code>${prettyBytesUtil(e.user.trafficLimitBytes)}</code>
+<b>Traffic:</b> <code>${prettyBytesUtil(effective.usedTrafficBytes)}</code>
+<b>Limit:</b> <code>${prettyBytesUtil(effective.trafficLimitBytes)}</code>${trafficLimitsBreakdown(e, true)}
 <b>Threshold:</b> <code>${e.user.lastTriggeredThreshold}%</code>`;
     },
 

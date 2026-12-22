@@ -18,7 +18,10 @@ import { GetAllPluginsQuery } from '@modules/node-plugins/queries/get-all-plugin
 import { NodesEntity } from '@modules/nodes';
 import { UpdateNodeCommand } from '@modules/nodes/commands/update-node';
 import { FindNodesByCriteriaQuery } from '@modules/nodes/queries/find-nodes-by-criteria';
-import { GetPreparedConfigWithUsersQuery } from '@modules/users/queries/get-prepared-config-with-users/get-prepared-config-with-users.query';
+import {
+    GetPreparedConfigWithUsersQuery,
+    IGetPreparedConfigWithUsersResponse,
+} from '@modules/users/queries/get-prepared-config-with-users/get-prepared-config-with-users.query';
 
 import { NodesQueuesService } from '@queue/_nodes';
 
@@ -81,8 +84,16 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
 
             const { response: nodes } = findNodesByCriteriaResult;
 
-            const activeInboundsOnNodes = new Map<string, ConfigProfileInboundEntity>();
+            const BASE_CATEGORY_KEY = '__BASE__';
+            const inboundsByCategoryKey = new Map<
+                string,
+                {
+                    categoryUuid: string | null;
+                    inbounds: Map<string, ConfigProfileInboundEntity>;
+                }
+            >();
             const activeNodeTags = new Map<string, string[]>();
+            const nodesToStart: NodesEntity[] = [];
 
             for (const node of nodes) {
                 await this.rawCacheService.delMany([
@@ -127,11 +138,19 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                     }),
                 );
 
+                const categoryKey = node.trafficLimitCategoryUuid ?? BASE_CATEGORY_KEY;
+                let group = inboundsByCategoryKey.get(categoryKey);
+                if (!group) {
+                    group = {
+                        categoryUuid: node.trafficLimitCategoryUuid,
+                        inbounds: new Map<string, ConfigProfileInboundEntity>(),
+                    };
+                    inboundsByCategoryKey.set(categoryKey, group);
+                }
+
                 for (const inbound of node.activeInbounds) {
-                    if (activeInboundsOnNodes.has(inbound.tag)) {
-                        continue;
-                    } else {
-                        activeInboundsOnNodes.set(inbound.tag, inbound);
+                    if (!group.inbounds.has(inbound.tag)) {
+                        group.inbounds.set(inbound.tag, inbound);
                     }
                 }
 
@@ -139,9 +158,10 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                     node.uuid,
                     node.activeInbounds.map((inbound) => inbound.tag),
                 );
+                nodesToStart.push(node);
             }
 
-            if (activeInboundsOnNodes.size === 0) {
+            if (nodesToStart.length === 0 || inboundsByCategoryKey.size === 0) {
                 return;
             }
 
@@ -158,7 +178,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
 
             const integrationsResult = await this.queryBus.execute(
                 new GetResolvedIntegrationsQuery([
-                    ...new Set(nodes.flatMap((node) => node.integrationUuids)),
+                    ...new Set(nodesToStart.flatMap((node) => node.integrationUuids)),
                 ]),
             );
 
@@ -169,25 +189,54 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
 
             const startTime = Date.now();
 
-            const config = await this.queryBus.execute(
-                new GetPreparedConfigWithUsersQuery(
-                    payload.profileUuid,
-                    Array.from(activeInboundsOnNodes.values()),
-                ),
+            const configsByCategoryKey = new Map<
+                string,
+                {
+                    xrayConfig: IGetPreparedConfigWithUsersResponse['config'];
+                    hashesPayload: IGetPreparedConfigWithUsersResponse['hashesPayload'];
+                }
+            >();
+
+            for (const [categoryKey, group] of inboundsByCategoryKey.entries()) {
+                const configResult = await this.queryBus.execute(
+                    new GetPreparedConfigWithUsersQuery(
+                        payload.profileUuid,
+                        Array.from(group.inbounds.values()),
+                        group.categoryUuid,
+                    ),
+                );
+
+                if (!configResult.isOk) {
+                    throw new Error(
+                        `Failed to get config for profile ${payload.profileUuid} and category ${categoryKey}`,
+                    );
+                }
+
+                configsByCategoryKey.set(categoryKey, {
+                    xrayConfig: configResult.response.config,
+                    hashesPayload: configResult.response.hashesPayload,
+                });
+            }
+
+            this.logger.log(
+                `Generated ${configsByCategoryKey.size} config(s) for nodes by Profile in ${Date.now() - startTime}ms`,
             );
 
-            this.logger.log(`Generated config for nodes by Profile in ${Date.now() - startTime}ms`);
-
             const mapper = async (node: NodesEntity) => {
-                if (!config.isOk) {
-                    throw new Error('Failed to get config');
+                const categoryKey = node.trafficLimitCategoryUuid ?? BASE_CATEGORY_KEY;
+                const preparedConfig = configsByCategoryKey.get(categoryKey);
+
+                if (!preparedConfig) {
+                    throw new Error(`Failed to get config for category ${categoryKey}`);
                 }
 
-                const activeNodeInboundsTags = new Set(activeNodeTags.get(node.uuid));
+                const nodeTags = activeNodeTags.get(node.uuid);
 
-                if (!activeNodeInboundsTags) {
+                if (!nodeTags) {
                     throw new Error('Failed to get active node inbounds tags');
                 }
+
+                const activeNodeInboundsTags = new Set(nodeTags);
 
                 const nodeIntegrations = mergeNodeIntegrations(
                     node.integrationUuids
@@ -298,15 +347,15 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                     }
                 }
 
-                const filteredInboundsHashes = config.response.hashesPayload.inbounds.filter(
+                const filteredInboundsHashes = preparedConfig.hashesPayload.inbounds.filter(
                     (inbound) => activeNodeInboundsTags.has(inbound.tag),
                 );
 
                 const startXrayResponse = await this.axios.startXray(
                     {
                         xrayConfig: {
-                            ...config.response.config,
-                            inbounds: config.response.config.inbounds!.filter(
+                            ...preparedConfig.xrayConfig,
+                            inbounds: preparedConfig.xrayConfig.inbounds!.filter(
                                 (inbound) =>
                                     activeNodeInboundsTags.has(inbound.tag!) ||
                                     this.isUnsecureInbound(inbound.protocol),
@@ -314,7 +363,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                         } as unknown as Record<string, unknown>,
                         internals: {
                             hashes: {
-                                emptyConfig: config.response.hashesPayload.emptyConfig,
+                                emptyConfig: preparedConfig.hashesPayload.emptyConfig,
                                 inbounds: filteredInboundsHashes,
                             },
                             forceRestart: payload.force ?? false,
@@ -387,7 +436,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                 }
             };
 
-            await pMap(nodes, mapper, { concurrency: this.CONCURRENCY });
+            await pMap(nodesToStart, mapper, { concurrency: this.CONCURRENCY });
 
             this.logger.log(
                 `Started all nodes with profile ${payload.profileUuid} in ${Date.now() - startTime}ms`,
