@@ -672,9 +672,13 @@ model TorrentBlockerReports {
 }
 
 model TrafficLimitCategories {
-  uuid        String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name        String  @unique @map("name") @db.VarChar(50)
-  description String? @map("description") @db.VarChar(255)
+  uuid                        String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name                        String  @unique @map("name") @db.VarChar(50)
+  description                 String? @map("description") @db.VarChar(255)
+  isAutoAssignEnabled         Boolean @default(false) @map("is_auto_assign_enabled")
+  defaultTrafficLimitBytes    BigInt  @default(0) @map("default_traffic_limit_bytes")
+  /// @kyselyType('NO_RESET' | 'DAY' | 'WEEK' | 'MONTH' | 'MONTH_ROLLING')
+  defaultTrafficLimitStrategy String  @default("NO_RESET") @map("default_traffic_limit_strategy")
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
@@ -682,6 +686,7 @@ model TrafficLimitCategories {
   nodes             Nodes[]
   userTrafficLimits UserTrafficLimits[]
 
+  @@index([isAutoAssignEnabled])
   @@map("traffic_limit_categories")
 }
 

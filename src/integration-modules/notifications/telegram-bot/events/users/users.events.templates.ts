@@ -108,12 +108,16 @@ ${userBasicInfo(e)}`;
     [EVENTS.USER.BANDWIDTH_USAGE_THRESHOLD_REACHED]: (e) => {
         if (e.skipTelegramNotification) return null;
         const effective = getEffectiveUserTraffic(e.user);
+        const effectiveThreshold = Math.max(
+            e.user.lastTriggeredThreshold,
+            ...e.user.trafficLimits.map((limit) => limit.lastTriggeredThreshold),
+        );
         return `
 ${userHeader("<tg-emoji emoji-id='5447644880824181073'>⚠️</tg-emoji>", 'bandwidth_usage_threshold_reached')}
 ${userBasicInfo(e)}
 <b>Traffic:</b> <code>${prettyBytesUtil(effective.usedTrafficBytes)}</code>
 <b>Limit:</b> <code>${prettyBytesUtil(effective.trafficLimitBytes)}</code>${trafficLimitsBreakdown(e, true)}
-<b>Threshold:</b> <code>${e.user.lastTriggeredThreshold}%</code>`;
+<b>Threshold:</b> <code>${effectiveThreshold}%</code>`;
     },
 
     [EVENTS.USER.NOT_CONNECTED]: (e) => {

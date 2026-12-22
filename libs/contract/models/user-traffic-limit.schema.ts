@@ -19,7 +19,7 @@ export const UserTrafficLimitSchema = z.object({
 
 export const UserTrafficLimitInputSchema = z.object({
     categoryUuid: z.uuid(),
-    trafficLimitBytes: z.number().min(0),
+    trafficLimitBytes: z.int().min(0),
     trafficLimitStrategy: z.enum(RESET_PERIODS).default(RESET_PERIODS.NO_RESET),
 });
 

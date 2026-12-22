@@ -70,6 +70,8 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
         await this.nodesQueuesService.queues.startNode.pause();
         await this.nodesQueuesService.queues.startAllNodes.pause();
 
+        const connectingNodeUuids = new Set<string>();
+
         try {
             const findNodesByCriteriaResult = await this.queryBus.execute(
                 new FindNodesByCriteriaQuery({
@@ -129,13 +131,6 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
 
                 this.logger.log(
                     `Node ${node.uuid} has ${node.activeInbounds.length} active inbounds.`,
-                );
-
-                await this.commandBus.execute(
-                    new UpdateNodeCommand({
-                        uuid: node.uuid,
-                        isConnecting: true,
-                    }),
                 );
 
                 const categoryKey = node.trafficLimitCategoryUuid ?? BASE_CATEGORY_KEY;
@@ -222,6 +217,16 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                 `Generated ${configsByCategoryKey.size} config(s) for nodes by Profile in ${Date.now() - startTime}ms`,
             );
 
+            for (const node of nodesToStart) {
+                await this.commandBus.execute(
+                    new UpdateNodeCommand({
+                        uuid: node.uuid,
+                        isConnecting: true,
+                    }),
+                );
+                connectingNodeUuids.add(node.uuid);
+            }
+
             const mapper = async (node: NodesEntity) => {
                 const categoryKey = node.trafficLimitCategoryUuid ?? BASE_CATEGORY_KEY;
                 const preparedConfig = configsByCategoryKey.get(categoryKey);
@@ -261,6 +266,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                             isConnecting: false,
                         }),
                     );
+                    connectingNodeUuids.delete(node.uuid);
 
                     this.logger.error(
                         `Pre-check failed. Node: ${node.uuid} – ${node.address}:${node.port}, error: ${xrayStatusResponse.message}`,
@@ -283,6 +289,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                             isConnecting: false,
                         }),
                     );
+                    connectingNodeUuids.delete(node.uuid);
 
                     this.logger.error(
                         `Node ${node.uuid} – unknown node version. Please upgrade Remnawave Node to the latest version.`,
@@ -307,6 +314,16 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                         const nodePlugin = pluginsMap.get(node.activePluginUuid);
 
                         if (!nodePlugin) {
+                            await this.commandBus.execute(
+                                new UpdateNodeCommand({
+                                    uuid: node.uuid,
+                                    isConnecting: false,
+                                    isConnected: false,
+                                    lastStatusMessage: `Node plugin not found: ${node.activePluginUuid}`,
+                                    lastStatusChange: new Date(),
+                                }),
+                            );
+                            connectingNodeUuids.delete(node.uuid);
                             this.logger.error(`Node plugin not found: ${node.activePluginUuid}`);
                             return;
                         }
@@ -339,6 +356,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                                 lastStatusChange: new Date(),
                             }),
                         );
+                        connectingNodeUuids.delete(node.uuid);
 
                         this.logger.error(
                             `Failed to sync node plugins: ${syncNodePluginsResponse.message}`,
@@ -395,6 +413,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                                 isConnecting: false,
                             }),
                         );
+                        connectingNodeUuids.delete(node.uuid);
 
                         return;
                     case true:
@@ -431,6 +450,7 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
                                 isConnecting: false,
                             }),
                         );
+                        connectingNodeUuids.delete(node.uuid);
 
                         return;
                 }
@@ -445,6 +465,21 @@ export class StartAllNodesByProfileQueueProcessor extends WorkerHost {
             this.logger.error(
                 `Error handling "${NODES_JOB_NAMES.START_ALL_BY_PROFILE}" job: ${error}`,
             );
+
+            for (const nodeUuid of connectingNodeUuids) {
+                try {
+                    await this.commandBus.execute(
+                        new UpdateNodeCommand({
+                            uuid: nodeUuid,
+                            isConnecting: false,
+                        }),
+                    );
+                } catch (resetError) {
+                    this.logger.error(
+                        `Failed to reset isConnecting flag for node ${nodeUuid}: ${resetError}`,
+                    );
+                }
+            }
         } finally {
             await this.nodesQueuesService.queues.startNode.resume();
             await this.nodesQueuesService.queues.startAllNodes.resume();

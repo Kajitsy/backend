@@ -1,9 +1,14 @@
+import type { TResetPeriods } from '@contract/constants';
+
 import { TrafficLimitCategoryEntity } from '../entities/traffic-limit-category.entity';
 
 export class TrafficLimitCategoryResponseModel {
     public readonly uuid: string;
     public readonly name: string;
     public readonly description: string | null;
+    public readonly isAutoAssignEnabled: boolean;
+    public readonly defaultTrafficLimitBytes: number;
+    public readonly defaultTrafficLimitStrategy: TResetPeriods;
     public readonly nodesCount: number;
     public readonly usersCount: number;
     public readonly createdAt: Date;
@@ -13,6 +18,9 @@ export class TrafficLimitCategoryResponseModel {
         this.uuid = entity.uuid;
         this.name = entity.name;
         this.description = entity.description ?? null;
+        this.isAutoAssignEnabled = entity.isAutoAssignEnabled;
+        this.defaultTrafficLimitBytes = Number(entity.defaultTrafficLimitBytes);
+        this.defaultTrafficLimitStrategy = entity.defaultTrafficLimitStrategy;
         this.nodesCount = entity.nodesCount;
         this.usersCount = entity.usersCount;
         this.createdAt = entity.createdAt;

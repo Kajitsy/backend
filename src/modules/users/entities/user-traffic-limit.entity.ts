@@ -1,4 +1,11 @@
-import { TResetPeriods } from '@contract/constants';
+import type { TResetPeriods } from '@contract/constants';
+
+function parseUtcDate(value: Date | string): Date {
+    if (value instanceof Date) {
+        return value;
+    }
+    return new Date(/[zZ]$|[+-]\d{2}:?\d{2}$/.test(value) ? value : `${value}Z`);
+}
 
 export interface IUserTrafficLimitRaw {
     uuid: string;
@@ -39,13 +46,11 @@ export class UserTrafficLimitEntity {
         this.trafficLimitStrategy = data.trafficLimitStrategy;
         this.lastTrafficResetAt =
             data.lastTrafficResetAt !== null && data.lastTrafficResetAt !== undefined
-                ? data.lastTrafficResetAt instanceof Date
-                    ? data.lastTrafficResetAt
-                    : new Date(data.lastTrafficResetAt)
+                ? parseUtcDate(data.lastTrafficResetAt)
                 : null;
         this.lastTriggeredThreshold = Number(data.lastTriggeredThreshold);
         this.isLimited = Boolean(data.isLimited);
-        this.createdAt = data.createdAt instanceof Date ? data.createdAt : new Date(data.createdAt);
-        this.updatedAt = data.updatedAt instanceof Date ? data.updatedAt : new Date(data.updatedAt);
+        this.createdAt = parseUtcDate(data.createdAt);
+        this.updatedAt = parseUtcDate(data.updatedAt);
     }
 }

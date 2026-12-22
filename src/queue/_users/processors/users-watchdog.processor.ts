@@ -1,5 +1,6 @@
 import { Job } from 'bullmq';
 import dayjs from 'dayjs';
+import { chunk } from 'lodash';
 
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
@@ -177,12 +178,14 @@ export class UsersWatchdogQueueProcessor extends WorkerHost {
             }
 
             for (const [categoryUuid, groupUsers] of byCategory.entries()) {
-                await this.eventBus.publish(
-                    new RemoveUsersFromNodeEvent(
-                        groupUsers.map((u) => ({ id: u.userId, vlessUuid: u.vlessUuid })),
-                        { onlyCategoryUuid: categoryUuid },
-                    ),
-                );
+                for (const usersChunk of chunk(groupUsers, 1000)) {
+                    await this.eventBus.publish(
+                        new RemoveUsersFromNodeEvent(
+                            usersChunk.map((u) => ({ id: u.userId, vlessUuid: u.vlessUuid })),
+                            { onlyCategoryUuid: categoryUuid },
+                        ),
+                    );
+                }
             }
 
             const byAssignedCategories = new Map<
@@ -201,12 +204,15 @@ export class UsersWatchdogQueueProcessor extends WorkerHost {
             }
 
             for (const groupUsers of byAssignedCategories.values()) {
-                await this.eventBus.publish(
-                    new RemoveUsersFromNodeEvent(
-                        groupUsers.map((u) => ({ id: u.userId, vlessUuid: u.vlessUuid })),
-                        { excludeCategoryUuids: groupUsers[0].assignedCategoryUuids },
-                    ),
-                );
+                const excludeCategoryUuids = groupUsers[0].assignedCategoryUuids;
+                for (const usersChunk of chunk(groupUsers, 1000)) {
+                    await this.eventBus.publish(
+                        new RemoveUsersFromNodeEvent(
+                            usersChunk.map((u) => ({ id: u.userId, vlessUuid: u.vlessUuid })),
+                            { excludeCategoryUuids },
+                        ),
+                    );
+                }
             }
 
             return;

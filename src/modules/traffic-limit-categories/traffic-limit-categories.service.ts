@@ -1,10 +1,12 @@
+import { TransactionHost } from '@nestjs-cls/transactional';
+import { TransactionalAdapterPrisma } from '@nestjs-cls/transactional-adapter-prisma';
 import { PrismaClientKnownRequestError } from '@prisma/client/runtime/library';
 
 import { Injectable, Logger } from '@nestjs/common';
 import { CommandBus, QueryBus } from '@nestjs/cqrs';
 
 import { fail, ok, TResult } from '@common/types';
-import { ERRORS, EVENTS } from '@libs/contracts/constants';
+import { ERRORS, EVENTS, RESET_PERIODS } from '@libs/contracts/constants';
 
 import { GetProfileUuidsByTrafficLimitCategoryQuery } from '@modules/nodes/queries/get-profile-uuids-by-traffic-limit-category';
 import { ReconcileLimitedUsersCommand } from '@modules/users/commands/reconcile-limited-users/reconcile-limited-users.command';
@@ -28,6 +30,7 @@ export class TrafficLimitCategoriesService {
 
     constructor(
         private readonly trafficLimitCategoriesRepository: TrafficLimitCategoriesRepository,
+        private readonly txHost: TransactionHost<TransactionalAdapterPrisma>,
         private readonly commandBus: CommandBus,
         private readonly queryBus: QueryBus,
         private readonly nodesQueuesService: NodesQueuesService,
@@ -66,9 +69,30 @@ export class TrafficLimitCategoriesService {
         dto: CreateTrafficLimitCategoryBodyDto,
     ): Promise<TResult<TrafficLimitCategoryResponseModel>> {
         try {
-            const category = await this.trafficLimitCategoriesRepository.create({
-                name: dto.name.trim(),
-                description: dto.description ?? null,
+            const category = await this.txHost.withTransaction(async () => {
+                const created = await this.trafficLimitCategoriesRepository.create({
+                    name: dto.name.trim(),
+                    description: dto.description ?? null,
+                    isAutoAssignEnabled: dto.isAutoAssignEnabled ?? false,
+                    defaultTrafficLimitBytes: BigInt(dto.defaultTrafficLimitBytes ?? 0),
+                    defaultTrafficLimitStrategy:
+                        dto.defaultTrafficLimitStrategy ?? RESET_PERIODS.NO_RESET,
+                });
+
+                if (!dto.applyToExistingUsers) {
+                    return created;
+                }
+
+                await this.trafficLimitCategoriesRepository.applyCategoryToExistingUsers(
+                    created.uuid,
+                    created.defaultTrafficLimitBytes,
+                    created.defaultTrafficLimitStrategy,
+                );
+
+                return (
+                    (await this.trafficLimitCategoriesRepository.findByUUID(created.uuid)) ??
+                    created
+                );
             });
 
             return ok(new TrafficLimitCategoryResponseModel(category));
@@ -87,17 +111,44 @@ export class TrafficLimitCategoriesService {
         dto: UpdateTrafficLimitCategoryBodyDto,
     ): Promise<TResult<TrafficLimitCategoryResponseModel>> {
         try {
-            const category = await this.trafficLimitCategoriesRepository.findByUUID(dto.uuid);
+            const updatedCategory = await this.txHost.withTransaction(async () => {
+                const category = await this.trafficLimitCategoriesRepository.findByUUID(dto.uuid);
 
-            if (!category) {
+                if (!category) {
+                    return null;
+                }
+
+                const updated = await this.trafficLimitCategoriesRepository.update({
+                    uuid: category.uuid,
+                    name: dto.name?.trim(),
+                    description: dto.description,
+                    isAutoAssignEnabled: dto.isAutoAssignEnabled,
+                    defaultTrafficLimitBytes:
+                        dto.defaultTrafficLimitBytes !== undefined
+                            ? BigInt(dto.defaultTrafficLimitBytes)
+                            : undefined,
+                    defaultTrafficLimitStrategy: dto.defaultTrafficLimitStrategy,
+                });
+
+                if (!dto.applyToExistingUsers) {
+                    return updated;
+                }
+
+                await this.trafficLimitCategoriesRepository.applyCategoryToExistingUsers(
+                    updated.uuid,
+                    updated.defaultTrafficLimitBytes,
+                    updated.defaultTrafficLimitStrategy,
+                );
+
+                return (
+                    (await this.trafficLimitCategoriesRepository.findByUUID(updated.uuid)) ??
+                    updated
+                );
+            });
+
+            if (!updatedCategory) {
                 return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
             }
-
-            const updatedCategory = await this.trafficLimitCategoriesRepository.update({
-                uuid: category.uuid,
-                name: dto.name?.trim(),
-                description: dto.description,
-            });
 
             return ok(new TrafficLimitCategoryResponseModel(updatedCategory));
         } catch (error) {
@@ -113,57 +164,85 @@ export class TrafficLimitCategoriesService {
 
     public async deleteCategory(uuid: string): Promise<TResult<boolean>> {
         try {
-            const category = await this.trafficLimitCategoriesRepository.findByUUID(uuid);
+            const txResult = await this.txHost.withTransaction(async () => {
+                const category = await this.trafficLimitCategoriesRepository.findByUUID(uuid);
 
-            if (!category) {
+                if (!category) {
+                    return {
+                        notFound: true as const,
+                    };
+                }
+
+                const profileUuidsResult = await this.queryBus.execute(
+                    new GetProfileUuidsByTrafficLimitCategoryQuery(category.uuid),
+                );
+
+                if (!profileUuidsResult.isOk) {
+                    this.logger.error(
+                        `Failed to get profile UUIDs for traffic limit category ${category.uuid}: ${profileUuidsResult.message}`,
+                    );
+                }
+
+                const affectedLimitedUserIds =
+                    await this.trafficLimitCategoriesRepository.getAffectedLimitedUserIdsByCategoryUuid(
+                        category.uuid,
+                    );
+
+                await this.trafficLimitCategoriesRepository.deleteByUUID(category.uuid);
+
+                let reactivatedUserIds: bigint[] = [];
+
+                if (affectedLimitedUserIds.length > 0) {
+                    const reconcileResult = await this.commandBus.execute(
+                        new ReconcileLimitedUsersCommand(affectedLimitedUserIds),
+                    );
+
+                    if (!reconcileResult.isOk) {
+                        this.logger.error(
+                            `Failed to reconcile limited users after deleting category ${category.uuid}: ${reconcileResult.message}`,
+                        );
+                        throw new Error(
+                            `Failed to reconcile limited users after deleting category ${category.uuid}: ${reconcileResult.message}`,
+                        );
+                    }
+
+                    reactivatedUserIds = reconcileResult.response;
+                }
+
+                return {
+                    notFound: false as const,
+                    categoryUuid: category.uuid,
+                    profileUuids: profileUuidsResult.isOk ? profileUuidsResult.response : [],
+                    reactivatedUserIds,
+                };
+            });
+
+            if (txResult.notFound) {
                 return fail(ERRORS.TRAFFIC_LIMIT_CATEGORY_NOT_FOUND);
             }
 
-            const profileUuidsResult = await this.queryBus.execute(
-                new GetProfileUuidsByTrafficLimitCategoryQuery(category.uuid),
-            );
-
-            const affectedLimitedUserIds =
-                await this.trafficLimitCategoriesRepository.getAffectedLimitedUserIdsByCategoryUuid(
-                    category.uuid,
-                );
-
-            await this.trafficLimitCategoriesRepository.deleteByUUID(category.uuid);
-
             let restartedAllNodes = false;
 
-            if (affectedLimitedUserIds.length > 0) {
-                const reconcileResult = await this.commandBus.execute(
-                    new ReconcileLimitedUsersCommand(affectedLimitedUserIds),
-                );
-
-                if (reconcileResult.isOk && reconcileResult.response.length > 0) {
-                    const reactivatedUserIds = reconcileResult.response;
-
-                    if (reactivatedUserIds.length >= 10_000) {
-                        this.logger.log(
-                            `Deleting category ${category.uuid} reactivated ${reactivatedUserIds.length} users (>= 10,000), restarting all nodes.`,
-                        );
-
-                        await this.nodesQueuesService.startAllNodes({
-                            emitter: 'deleteTrafficLimitCategory',
-                        });
-                        restartedAllNodes = true;
-                    } else {
-                        await this.usersQueuesService.fireUserEventBulk({
-                            users: reactivatedUserIds.map((id: bigint) => ({ id })),
-                            userEvent: EVENTS.USER.ENABLED,
-                        });
-                    }
-                } else if (!reconcileResult.isOk) {
-                    this.logger.error(
-                        `Failed to reconcile limited users after deleting category ${category.uuid}: ${reconcileResult.message}`,
+            if (txResult.reactivatedUserIds.length > 0) {
+                if (txResult.reactivatedUserIds.length >= 10_000) {
+                    this.logger.log(
+                        `Deleting category ${txResult.categoryUuid} reactivated ${txResult.reactivatedUserIds.length} users (>= 10,000), restarting all nodes.`,
                     );
+
+                    await this.nodesQueuesService.startAllNodes({
+                        emitter: 'deleteTrafficLimitCategory',
+                    });
+                    restartedAllNodes = true;
+                } else {
+                    await this.usersQueuesService.fireUserEventBulk({
+                        users: txResult.reactivatedUserIds.map((id: bigint) => ({ id })),
+                        userEvent: EVENTS.USER.ENABLED,
+                    });
                 }
             }
 
-            if (!restartedAllNodes && profileUuidsResult.isOk) {
-                for (const profileUuid of profileUuidsResult.response) {
+            if (!restartedAllNodes) {
+                for (const profileUuid of txResult.profileUuids) {
                     await this.nodesQueuesService.startAllNodesByProfile({
                         profileUuid,
                         emitter: 'deleteTrafficLimitCategory',

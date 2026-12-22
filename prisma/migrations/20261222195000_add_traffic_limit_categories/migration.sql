@@ -3,6 +3,9 @@ CREATE TABLE "traffic_limit_categories" (
     "uuid" UUID NOT NULL DEFAULT gen_random_uuid(),
     "name" VARCHAR(50) NOT NULL,
     "description" VARCHAR(255),
+    "is_auto_assign_enabled" BOOLEAN NOT NULL DEFAULT false,
+    "default_traffic_limit_bytes" BIGINT NOT NULL DEFAULT 0,
+    "default_traffic_limit_strategy" TEXT NOT NULL DEFAULT 'NO_RESET',
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -43,6 +46,9 @@ WHERE ut."id" = u."id"
 
 -- CreateIndex
 CREATE UNIQUE INDEX "traffic_limit_categories_name_key" ON "traffic_limit_categories"("name");
+
+-- CreateIndex
+CREATE INDEX "traffic_limit_categories_is_auto_assign_enabled_idx" ON "traffic_limit_categories"("is_auto_assign_enabled");
 
 -- CreateIndex
 CREATE INDEX "user_traffic_limits_user_id_idx" ON "user_traffic_limits"("user_id");

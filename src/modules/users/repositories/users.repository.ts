@@ -6,14 +6,16 @@ import type {
     IUserStats,
     IUserTrafficLimitInput,
 } from '../interfaces';
+import type { TResetPeriods, TUsersStatus } from '@contract/constants';
+import type { ExpressionBuilder, SelectExpression } from 'kysely';
+import type { DB } from 'prisma/generated/types';
 
-import { TResetPeriods, TUsersStatus, USERS_STATUS } from '@contract/constants';
+import { USERS_STATUS } from '@contract/constants';
 import { Transactional, TransactionHost } from '@nestjs-cls/transactional';
 import { TransactionalAdapterPrisma } from '@nestjs-cls/transactional-adapter-prisma';
 import dayjs from 'dayjs';
-import { SelectExpression, sql, ExpressionBuilder } from 'kysely';
+import { sql } from 'kysely';
 import { jsonArrayFrom } from 'kysely/helpers/postgres';
-import { DB } from 'prisma/generated/types';
 
 import { Injectable, Logger } from '@nestjs/common';
 
@@ -42,35 +44,52 @@ export interface IUpdateExceededTrafficUsersResult {
     newlyLimitedBaseUsers: { userId: bigint; vlessUuid: string; assignedCategoryUuids: string[] }[];
 }
 
-const EFFECTIVE_USED_TRAFFIC_SQL = sql<number>`("user_traffic"."used_traffic_bytes" + COALESCE((SELECT SUM("used_traffic_bytes") FROM "user_traffic_limits" WHERE "user_id" = "users"."id"), 0))`;
-
 const EFFECTIVE_TRAFFIC_LIMIT_SQL = sql<number>`((CASE WHEN "users"."traffic_limit_bytes" > 0 THEN "users"."traffic_limit_bytes" ELSE 0 END) + COALESCE((SELECT SUM("traffic_limit_bytes") FROM "user_traffic_limits" WHERE "user_id" = "users"."id" AND "traffic_limit_bytes" > 0), 0))`;
+
+const EFFECTIVE_USED_TRAFFIC_SQL = sql<number>`(
+    CASE
+        WHEN (${EFFECTIVE_TRAFFIC_LIMIT_SQL}) > 0 THEN
+            (CASE WHEN "users"."traffic_limit_bytes" > 0 THEN "user_traffic"."used_traffic_bytes" ELSE 0 END)
+            + COALESCE((SELECT SUM(utl."used_traffic_bytes") FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id" AND utl."traffic_limit_bytes" > 0), 0)
+        ELSE
+            "user_traffic"."used_traffic_bytes"
+            + COALESCE((SELECT SUM(utl."used_traffic_bytes") FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id"), 0)
+    END
+)`;
+
+const HAS_UNCOVERED_BASE_NODE_SQL = sql<boolean>`EXISTS (
+    SELECT 1 FROM "nodes" n
+    WHERE n."is_disabled" = false
+      AND (
+          n."traffic_limit_category_uuid" IS NULL
+          OR NOT EXISTS (
+              SELECT 1 FROM "user_traffic_limits" utl2
+              WHERE utl2."user_id" = "users"."id"
+                AND utl2."category_uuid" = n."traffic_limit_category_uuid"
+          )
+      )
+)`;
 
 const ALL_LIMITS_EXHAUSTED_SQL = sql<boolean>`(
     (
         NOT EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
+        AND "users"."traffic_limit_bytes" > 0
         AND "user_traffic"."is_base_traffic_limited" = true
     )
     OR (
         EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
-        AND NOT EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id" AND utl."is_limited" = false)
-        AND ("users"."traffic_limit_bytes" = 0 OR "user_traffic"."is_base_traffic_limited" = true)
-    )
-)`;
-
-const NOT_ALL_LIMITS_EXHAUSTED_SQL = sql<boolean>`(
-    (
-        NOT EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
-        AND "user_traffic"."is_base_traffic_limited" = false
-    )
-    OR (
-        EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id")
+        AND NOT EXISTS (
+            SELECT 1 FROM "user_traffic_limits" utl
+            WHERE utl."user_id" = "users"."id" AND utl."is_limited" = false
+        )
         AND (
-            EXISTS (SELECT 1 FROM "user_traffic_limits" utl WHERE utl."user_id" = "users"."id" AND utl."is_limited" = false)
-            OR ("users"."traffic_limit_bytes" > 0 AND "user_traffic"."is_base_traffic_limited" = false)
+            ("users"."traffic_limit_bytes" > 0 AND "user_traffic"."is_base_traffic_limited" = true)
+            OR ("users"."traffic_limit_bytes" = 0 AND NOT (${HAS_UNCOVERED_BASE_NODE_SQL}))
         )
     )
 )`;
+
+const NOT_ALL_LIMITS_EXHAUSTED_SQL = sql<boolean>`NOT (${ALL_LIMITS_EXHAUSTED_SQL})`;
 
 const USERS_FILTER_COLUMN_MAP = {
     id: sql.ref('users.id'),
@@ -159,9 +178,18 @@ export class UsersRepository {
         };
     }
 
+    @Transactional()
     public async bulkIncrementUsedTraffic(
         userUsageList: { u: string; b: string; n: string }[],
     ): Promise<{ id: bigint }[]> {
+        if (userUsageList.length === 0) {
+            return [];
+        }
+
+        const provisionQuery =
+            BulkUpdateUserUsedTrafficBuilder.buildAutoAssignProvisionQuery(userUsageList);
+        await this.prisma.tx.$executeRaw(provisionQuery);
+
         const { query } = new BulkUpdateUserUsedTrafficBuilder(userUsageList);
         const result = await this.prisma.tx.$queryRaw<{ id: bigint }[]>(query);
 
@@ -279,9 +307,14 @@ export class UsersRepository {
             return null;
         }
 
+        const hasUncoveredBaseNode =
+            updatedUser.trafficLimitBytes === 0n && updatedUser.trafficLimits.length > 0
+                ? await this.hasUncoveredBaseNode(userId)
+                : false;
+
         if (
             updatedUser.status === USERS_STATUS.LIMITED &&
-            !areAllUserLimitsExhausted(updatedUser)
+            !areAllUserLimitsExhausted(updatedUser, hasUncoveredBaseNode)
         ) {
             await this.prisma.tx.users.update({
                 where: { id: userId },
@@ -309,37 +342,81 @@ export class UsersRepository {
     public async updateExceededTrafficUsers(): Promise<IUpdateExceededTrafficUsersResult> {
         const now = new Date();
 
-        const newlyLimitedCategories = await this.qb.kysely
-            .updateTable('userTrafficLimits')
-            .set({ isLimited: true, updatedAt: now })
-            .from('users')
-            .whereRef('users.id', '=', 'userTrafficLimits.userId')
-            .where('users.status', '=', USERS_STATUS.ACTIVE)
-            .where('userTrafficLimits.isLimited', '=', false)
-            .where('userTrafficLimits.trafficLimitBytes', '>', 0n)
-            .whereRef(
-                'userTrafficLimits.usedTrafficBytes',
-                '>=',
-                'userTrafficLimits.trafficLimitBytes',
-            )
-            .returning([
-                'userTrafficLimits.userId',
-                'users.vlessUuid',
-                'userTrafficLimits.categoryUuid',
-            ])
-            .execute();
-
+        // Step 1: Lock and update user_traffic ordered by user_traffic.id
         const rawNewlyLimitedBaseUsers = await this.qb.kysely
+            .with('lockedUt', (db) =>
+                db
+                    .selectFrom('userTraffic')
+                    .innerJoin('users', 'users.id', 'userTraffic.id')
+                    .select(['userTraffic.id', 'users.vlessUuid'])
+                    .where('users.status', '=', USERS_STATUS.ACTIVE)
+                    .where('userTraffic.isBaseTrafficLimited', '=', false)
+                    .where('users.trafficLimitBytes', '>', 0n)
+                    .whereRef('userTraffic.usedTrafficBytes', '>=', 'users.trafficLimitBytes')
+                    .orderBy('userTraffic.id')
+                    .forUpdate('userTraffic'),
+            )
             .updateTable('userTraffic')
             .set({ isBaseTrafficLimited: true })
-            .from('users')
-            .whereRef('users.id', '=', 'userTraffic.id')
-            .where('users.status', '=', USERS_STATUS.ACTIVE)
-            .where('userTraffic.isBaseTrafficLimited', '=', false)
-            .where('users.trafficLimitBytes', '>', 0n)
-            .whereRef('userTraffic.usedTrafficBytes', '>=', 'users.trafficLimitBytes')
-            .returning(['users.id as userId', 'users.vlessUuid'])
+            .from('lockedUt')
+            .whereRef('userTraffic.id', '=', 'lockedUt.id')
+            .returning(['lockedUt.id as userId', 'lockedUt.vlessUuid'])
             .execute();
+
+        // Step 2: Lock and update user_traffic_limits ordered by user_traffic_limits.uuid
+        const newlyLimitedCategories = await this.qb.kysely
+            .with('lockedUtl', (db) =>
+                db
+                    .selectFrom('userTrafficLimits')
+                    .innerJoin('users', 'users.id', 'userTrafficLimits.userId')
+                    .select([
+                        'userTrafficLimits.uuid',
+                        'userTrafficLimits.userId',
+                        'users.vlessUuid',
+                        'userTrafficLimits.categoryUuid',
+                    ])
+                    .where('users.status', '=', USERS_STATUS.ACTIVE)
+                    .where('userTrafficLimits.isLimited', '=', false)
+                    .where('userTrafficLimits.trafficLimitBytes', '>', 0n)
+                    .whereRef(
+                        'userTrafficLimits.usedTrafficBytes',
+                        '>=',
+                        'userTrafficLimits.trafficLimitBytes',
+                    )
+                    .orderBy('userTrafficLimits.uuid')
+                    .forUpdate('userTrafficLimits'),
+            )
+            .updateTable('userTrafficLimits')
+            .set({ isLimited: true, updatedAt: now })
+            .from('lockedUtl')
+            .whereRef('userTrafficLimits.uuid', '=', 'lockedUtl.uuid')
+            .returning(['lockedUtl.userId', 'lockedUtl.vlessUuid', 'lockedUtl.categoryUuid'])
+            .execute();
+
+        // Step 3: Lock and update users ordered by users.id
+        const globallyLimitedUsers = await this.qb.kysely
+            .with('lockedUsers', (db) =>
+                db
+                    .selectFrom('users')
+                    .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
+                    .select('users.id')
+                    .where('users.status', '=', USERS_STATUS.ACTIVE)
+                    .where(ALL_LIMITS_EXHAUSTED_SQL)
+                    .orderBy('users.id')
+                    .forUpdate('users'),
+            )
+            .updateTable('users')
+            .set({ status: USERS_STATUS.LIMITED, updatedAt: now })
+            .from('lockedUsers')
+            .whereRef('users.id', '=', 'lockedUsers.id')
+            .returning(['users.id'])
+            .execute();
+
+        // Step 4: Exclude globally limited users first, then fetch assigned categories via ANY(string_to_array)
+        const globallyLimitedIdSet = new Set(globallyLimitedUsers.map((u) => u.id));
+        const remainingBaseUsers = rawNewlyLimitedBaseUsers.filter(
+            (u) => !globallyLimitedIdSet.has(u.userId),
+        );
 
         let newlyLimitedBaseUsers: {
             userId: bigint;
@@ -347,12 +424,14 @@ export class UsersRepository {
             assignedCategoryUuids: string[];
         }[] = [];
 
-        if (rawNewlyLimitedBaseUsers.length > 0) {
-            const baseUserIds = rawNewlyLimitedBaseUsers.map((u) => u.userId);
+        if (remainingBaseUsers.length > 0) {
+            const remainingBaseIds = remainingBaseUsers.map((u) => u.userId.toString());
             const assignedRows = await this.qb.kysely
                 .selectFrom('userTrafficLimits')
                 .select(['userId', 'categoryUuid'])
-                .where('userId', 'in', baseUserIds)
+                .where(
+                    sql<boolean>`"user_id" = ANY(string_to_array(${remainingBaseIds.join(',')}, ',')::bigint[])`,
+                )
                 .execute();
 
             const categoriesByUserId = new Map<bigint, string[]>();
@@ -365,22 +444,12 @@ export class UsersRepository {
                 }
             }
 
-            newlyLimitedBaseUsers = rawNewlyLimitedBaseUsers.map((u) => ({
+            newlyLimitedBaseUsers = remainingBaseUsers.map((u) => ({
                 userId: u.userId,
                 vlessUuid: u.vlessUuid,
                 assignedCategoryUuids: categoriesByUserId.get(u.userId) ?? [],
             }));
         }
-
-        const globallyLimitedUsers = await this.qb.kysely
-            .updateTable('users')
-            .set({ status: USERS_STATUS.LIMITED, updatedAt: now })
-            .from('userTraffic')
-            .whereRef('userTraffic.id', '=', 'users.id')
-            .where('users.status', '=', USERS_STATUS.ACTIVE)
-            .where(ALL_LIMITS_EXHAUSTED_SQL)
-            .returning(['users.id'])
-            .execute();
 
         return {
             globallyLimitedUsers,
@@ -807,6 +876,242 @@ export class UsersRepository {
         return await this.findUniqueByCriteria({ id }, { activeInternalSquads: true });
     }
 
+    @Transactional()
+    public async updateWithReconciliation(
+        dto: IUpdateUserDto,
+        explicitStatus?: TUsersStatus,
+    ): Promise<{
+        user: UserEntity;
+        statusTransition: 'NONE' | 'TO_ACTIVE' | 'TO_LIMITED';
+    } | null> {
+        const {
+            id,
+            activeInternalSquads,
+            trafficLimits,
+            isBaseTrafficLimited: _ignoredBaseFlag,
+            ...data
+        } = dto;
+
+        await this.prisma.tx.users.update({
+            select: {
+                id: true,
+            },
+            where: { id },
+            data,
+        });
+
+        if (activeInternalSquads) {
+            await this.removeUserFromInternalSquads(id);
+            await this.addUserToInternalSquads(id, activeInternalSquads);
+        }
+
+        const freshBase = await this.qb.kysely
+            .selectFrom('users')
+            .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
+            .select([
+                'users.trafficLimitBytes',
+                'users.status',
+                'userTraffic.usedTrafficBytes',
+                'userTraffic.isBaseTrafficLimited',
+            ])
+            .where('users.id', '=', id)
+            .forUpdate('userTraffic')
+            .executeTakeFirst();
+
+        if (!freshBase) {
+            return null;
+        }
+
+        const freshBaseLimit = BigInt(freshBase.trafficLimitBytes);
+        const freshBaseUsed = BigInt(freshBase.usedTrafficBytes);
+        const nextIsBaseTrafficLimited = freshBaseLimit > 0n && freshBaseUsed >= freshBaseLimit;
+
+        if (freshBase.isBaseTrafficLimited !== nextIsBaseTrafficLimited) {
+            await this.prisma.tx.userTraffic.update({
+                where: { id },
+                data: { isBaseTrafficLimited: nextIsBaseTrafficLimited },
+            });
+        }
+
+        if (trafficLimits !== undefined) {
+            const existingLimits = await this.qb.kysely
+                .selectFrom('userTrafficLimits')
+                .selectAll()
+                .where('userId', '=', id)
+                .orderBy('uuid')
+                .forUpdate()
+                .execute();
+
+            const existingByCategory = new Map(
+                existingLimits.map((limit) => [limit.categoryUuid, limit]),
+            );
+            const incomingCategoryUuids = new Set(trafficLimits.map((limit) => limit.categoryUuid));
+
+            const removedUuids = existingLimits
+                .filter((limit) => !incomingCategoryUuids.has(limit.categoryUuid))
+                .map((limit) => limit.uuid);
+
+            if (removedUuids.length > 0) {
+                await this.prisma.tx.userTrafficLimits.deleteMany({
+                    where: { uuid: { in: removedUuids } },
+                });
+            }
+
+            const toInsert: {
+                userId: bigint;
+                categoryUuid: string;
+                trafficLimitBytes: bigint;
+                trafficLimitStrategy: TResetPeriods;
+                usedTrafficBytes: bigint;
+                lifetimeUsedTrafficBytes: bigint;
+                isLimited: boolean;
+            }[] = [];
+
+            for (const incoming of trafficLimits) {
+                const existing = existingByCategory.get(incoming.categoryUuid);
+                if (existing) {
+                    const existingLimitBytes = BigInt(existing.trafficLimitBytes);
+                    const existingUsedBytes = BigInt(existing.usedTrafficBytes);
+                    const limitChanged = existingLimitBytes !== incoming.trafficLimitBytes;
+                    const isLimited =
+                        incoming.trafficLimitBytes > 0n &&
+                        existingUsedBytes >= incoming.trafficLimitBytes;
+
+                    if (
+                        limitChanged ||
+                        existing.trafficLimitStrategy !== incoming.trafficLimitStrategy ||
+                        existing.isLimited !== isLimited
+                    ) {
+                        await this.prisma.tx.userTrafficLimits.update({
+                            where: { uuid: existing.uuid },
+                            data: {
+                                trafficLimitBytes: incoming.trafficLimitBytes,
+                                trafficLimitStrategy: incoming.trafficLimitStrategy,
+                                isLimited,
+                                ...(limitChanged ? { lastTriggeredThreshold: 0 } : {}),
+                            },
+                        });
+                    }
+                } else {
+                    toInsert.push({
+                        userId: id,
+                        categoryUuid: incoming.categoryUuid,
+                        trafficLimitBytes: incoming.trafficLimitBytes,
+                        trafficLimitStrategy: incoming.trafficLimitStrategy,
+                        usedTrafficBytes: 0n,
+                        lifetimeUsedTrafficBytes: 0n,
+                        isLimited: false,
+                    });
+                }
+            }
+
+            if (toInsert.length > 0) {
+                await this.prisma.tx.userTrafficLimits.createMany({
+                    data: toInsert,
+                });
+            }
+        } else {
+            await this.qb.kysely
+                .with('lockedUtl', (db) =>
+                    db
+                        .selectFrom('userTrafficLimits')
+                        .select('uuid')
+                        .where('userId', '=', id)
+                        .where(
+                            sql<boolean>`"user_traffic_limits"."is_limited" IS DISTINCT FROM ("user_traffic_limits"."traffic_limit_bytes" > 0 AND "user_traffic_limits"."used_traffic_bytes" >= "user_traffic_limits"."traffic_limit_bytes")`,
+                        )
+                        .orderBy('uuid')
+                        .forUpdate(),
+                )
+                .updateTable('userTrafficLimits')
+                .from('lockedUtl')
+                .whereRef('userTrafficLimits.uuid', '=', 'lockedUtl.uuid')
+                .set({
+                    isLimited: sql<boolean>`("user_traffic_limits"."traffic_limit_bytes" > 0 AND "user_traffic_limits"."used_traffic_bytes" >= "user_traffic_limits"."traffic_limit_bytes")`,
+                    updatedAt: new Date(),
+                })
+                .execute();
+        }
+
+        let updatedUser = await this.findUniqueByCriteria({ id }, { activeInternalSquads: true });
+
+        if (!updatedUser) {
+            return null;
+        }
+
+        const hasUncoveredBaseNode =
+            updatedUser.trafficLimitBytes === 0n && updatedUser.trafficLimits.length > 0
+                ? await this.hasUncoveredBaseNode(id)
+                : false;
+
+        const limitsExhausted = areAllUserLimitsExhausted(updatedUser, hasUncoveredBaseNode);
+        let statusTransition: 'NONE' | 'TO_ACTIVE' | 'TO_LIMITED' = 'NONE';
+
+        if (
+            updatedUser.status === USERS_STATUS.LIMITED &&
+            !limitsExhausted &&
+            explicitStatus !== USERS_STATUS.DISABLED
+        ) {
+            await this.prisma.tx.users.update({
+                where: { id },
+                data: { status: USERS_STATUS.ACTIVE },
+            });
+            statusTransition = 'TO_ACTIVE';
+            updatedUser = await this.findUniqueByCriteria({ id }, { activeInternalSquads: true });
+            if (!updatedUser) {
+                return null;
+            }
+        } else if (
+            updatedUser.status === USERS_STATUS.ACTIVE &&
+            limitsExhausted &&
+            explicitStatus !== USERS_STATUS.DISABLED
+        ) {
+            await this.prisma.tx.users.update({
+                where: { id },
+                data: { status: USERS_STATUS.LIMITED },
+            });
+            statusTransition = 'TO_LIMITED';
+            updatedUser = await this.findUniqueByCriteria({ id }, { activeInternalSquads: true });
+            if (!updatedUser) {
+                return null;
+            }
+        }
+
+        return {
+            user: updatedUser,
+            statusTransition,
+        };
+    }
+
+    private async hasUncoveredBaseNode(userId: bigint): Promise<boolean> {
+        const row = await this.qb.kysely
+            .selectFrom('nodes')
+            .select(sql.lit(1).as('one'))
+            .where('nodes.isDisabled', '=', false)
+            .where((eb) =>
+                eb.or([
+                    eb('nodes.trafficLimitCategoryUuid', 'is', null),
+                    eb.not(
+                        eb.exists(
+                            eb
+                                .selectFrom('userTrafficLimits')
+                                .select(sql.lit(1).as('one'))
+                                .where('userTrafficLimits.userId', '=', userId)
+                                .whereRef(
+                                    'userTrafficLimits.categoryUuid',
+                                    '=',
+                                    'nodes.trafficLimitCategoryUuid',
+                                ),
+                        ),
+                    ),
+                ]),
+            )
+            .limit(1)
+            .executeTakeFirst();
+
+        return row !== undefined;
+    }
+
     public async updateUserStatus(id: bigint, status: TUsersStatus): Promise<boolean> {
         const result = await this.qb.kysely
             .updateTable('users')
@@ -1095,7 +1400,7 @@ export class UsersRepository {
                             )
                             .where('users.status', '!=', USERS_STATUS.LIMITED)
                             .orderBy('userTrafficLimits.uuid')
-                            .forUpdate(),
+                            .forUpdate('userTrafficLimits'),
                     )
                     .with('updatedLimits', (db) =>
                         db
@@ -1143,6 +1448,28 @@ export class UsersRepository {
     public async resetLimitedUserTraffic(strategy: TResetPeriods): Promise<{ id: bigint }[]> {
         const now = new Date();
         const touchedUserIdSet = new Set<bigint>();
+
+        // Lock candidate LIMITED users first in deterministic id order so lock acquisition
+        // strictly follows: users (ORDER BY id) -> user_traffic (ORDER BY id) -> user_traffic_limits (ORDER BY uuid)
+        await this.qb.kysely
+            .selectFrom('users')
+            .select('users.id')
+            .where('users.status', '=', USERS_STATUS.LIMITED)
+            .where((eb) =>
+                eb.or([
+                    eb('users.trafficLimitStrategy', '=', strategy),
+                    eb.exists(
+                        eb
+                            .selectFrom('userTrafficLimits')
+                            .select(sql.lit(1).as('one'))
+                            .whereRef('userTrafficLimits.userId', '=', 'users.id')
+                            .where('userTrafficLimits.trafficLimitStrategy', '=', strategy),
+                    ),
+                ]),
+            )
+            .orderBy('users.id')
+            .forUpdate()
+            .execute();
 
         let targetIdsQuery = this.qb.kysely
             .selectFrom('users')
@@ -1203,7 +1530,7 @@ export class UsersRepository {
             .where('userTrafficLimits.trafficLimitStrategy', '=', strategy)
             .where('users.status', '=', USERS_STATUS.LIMITED)
             .orderBy('userTrafficLimits.uuid')
-            .forUpdate();
+            .forUpdate('userTrafficLimits');
 
         if (strategy === 'MONTH_ROLLING') {
             limitTargetQuery = limitTargetQuery
@@ -1256,15 +1583,23 @@ export class UsersRepository {
         }
 
         const result = await this.qb.kysely
+            .with('lockedUsers', (db) =>
+                db
+                    .selectFrom('users')
+                    .innerJoin('userTraffic', 'userTraffic.id', 'users.id')
+                    .select('users.id')
+                    .where('users.status', '=', USERS_STATUS.LIMITED)
+                    .where(
+                        sql<boolean>`"users"."id" = ANY(string_to_array(${userIds.map((id) => id.toString()).join(',')}, ',')::bigint[])`,
+                    )
+                    .where(NOT_ALL_LIMITS_EXHAUSTED_SQL)
+                    .orderBy('users.id')
+                    .forUpdate('users'),
+            )
             .updateTable('users')
             .set({ status: USERS_STATUS.ACTIVE, updatedAt: new Date() })
-            .from('userTraffic')
-            .whereRef('userTraffic.id', '=', 'users.id')
-            .where('users.status', '=', USERS_STATUS.LIMITED)
-            .where(
-                sql<boolean>`"users"."id" = ANY(string_to_array(${userIds.map((id) => id.toString()).join(',')}, ',')::bigint[])`,
-            )
-            .where(NOT_ALL_LIMITS_EXHAUSTED_SQL)
+            .from('lockedUsers')
+            .whereRef('users.id', '=', 'lockedUsers.id')
             .returning(['users.id'])
             .execute();
 
@@ -1940,11 +2275,19 @@ export class UsersRepository {
                         'lifetimeUsedTrafficBytes',
                     ),
                     'userTrafficLimits.trafficLimitStrategy',
-                    'userTrafficLimits.lastTrafficResetAt',
+                    sql<
+                        string | null
+                    >`(${utlEb.ref('userTrafficLimits.lastTrafficResetAt')} AT TIME ZONE 'UTC')`.as(
+                        'lastTrafficResetAt',
+                    ),
                     'userTrafficLimits.lastTriggeredThreshold',
                     'userTrafficLimits.isLimited',
-                    'userTrafficLimits.createdAt',
-                    'userTrafficLimits.updatedAt',
+                    sql<string>`(${utlEb.ref('userTrafficLimits.createdAt')} AT TIME ZONE 'UTC')`.as(
+                        'createdAt',
+                    ),
+                    sql<string>`(${utlEb.ref('userTrafficLimits.updatedAt')} AT TIME ZONE 'UTC')`.as(
+                        'updatedAt',
+                    ),
                 ])
                 .whereRef('userTrafficLimits.userId', '=', 'users.id')
                 .orderBy('userTrafficLimits.createdAt', 'asc'),

@@ -1,3 +1,5 @@
+import type { IGetUserByUnique, IUpdateUserDto, IUserTrafficLimitInput } from './interfaces';
+
 import { Prisma } from '@prisma/client';
 import dayjs from 'dayjs';
 import { customAlphabet } from 'nanoid';
@@ -8,7 +10,8 @@ import { EventBus, QueryBus } from '@nestjs/cqrs';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 
 import { TypedConfigService } from '@common/config/app-config';
-import { fail, ok, TResult } from '@common/types';
+import { fail, ok } from '@common/types';
+import type { TResult } from '@common/types';
 import {
     compileShortUuidPattern,
     mapDefined,
@@ -24,6 +27,7 @@ import { AddUserToNodeEvent } from '@modules/nodes/events/add-user-to-node';
 import { AddUsersToNodeEvent } from '@modules/nodes/events/add-users-to-node';
 import { RemoveUserFromNodeEvent } from '@modules/nodes/events/remove-user-from-node';
 import { RemoveUsersFromNodeEvent } from '@modules/nodes/events/remove-users-from-node';
+import { GetAutoAssignTrafficLimitCategoriesQuery } from '@modules/traffic-limit-categories/queries/get-auto-assign-traffic-limit-categories/get-auto-assign-traffic-limit-categories.query';
 import { GetUserSubscriptionRequestHistoryQuery } from '@modules/user-subscription-request-history/queries/get-user-subscription-request-history';
 
 import { UsersQueuesService } from '@queue/_users';
@@ -40,14 +44,12 @@ import {
     UpdateUserBodyDto,
 } from './dtos';
 import { BaseUserEntity, UserEntity } from './entities';
-import { IGetUserByUnique, IUpdateUserDto } from './interfaces';
 import {
     GetUserAccessibleNodesResponseModel,
     GetUserSubscriptionRequestHistoryResponseModel,
     ResolveUserResponseModel,
 } from './models';
 import { UsersRepository } from './repositories/users.repository';
-import { areAllUserLimitsExhausted } from './utils';
 
 @Injectable()
 export class UsersService {
@@ -70,6 +72,8 @@ export class UsersService {
     }
 
     public async createUser(dto: CreateUserBodyDto): Promise<TResult<UserEntity>> {
+        let trafficLimits: IUserTrafficLimitInput[] | undefined;
+
         try {
             const userEntity = new BaseUserEntity({
                 username: dto.username,
@@ -91,11 +95,24 @@ export class UsersService {
                 externalSquadUuid: dto.externalSquadUuid,
             });
 
-            const trafficLimits = dto.trafficLimits?.map((limit) => ({
-                categoryUuid: limit.categoryUuid,
-                trafficLimitBytes: BigInt(limit.trafficLimitBytes),
-                trafficLimitStrategy: limit.trafficLimitStrategy,
-            }));
+            if (dto.trafficLimits === undefined) {
+                const autoAssignResult = await this.queryBus.execute(
+                    new GetAutoAssignTrafficLimitCategoriesQuery(),
+                );
+                if (autoAssignResult.isOk && autoAssignResult.response.length > 0) {
+                    trafficLimits = autoAssignResult.response.map((cat) => ({
+                        categoryUuid: cat.uuid,
+                        trafficLimitBytes: cat.defaultTrafficLimitBytes,
+                        trafficLimitStrategy: cat.defaultTrafficLimitStrategy,
+                    }));
+                }
+            } else {
+                trafficLimits = dto.trafficLimits.map((limit) => ({
+                    categoryUuid: limit.categoryUuid,
+                    trafficLimitBytes: BigInt(limit.trafficLimitBytes),
+                    trafficLimitStrategy: limit.trafficLimitStrategy,
+                }));
+            }
 
             const { id } = await this.userRepository.create(
                 userEntity,
@@ -145,7 +162,7 @@ export class UsersService {
             if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
                 const fieldName = String(error.meta?.field_name ?? '');
                 if (
-                    !fieldName ||
+                    (!fieldName && Boolean(trafficLimits?.length)) ||
                     fieldName.includes('category_uuid') ||
                     fieldName.includes('traffic_limit_categories') ||
                     error.meta?.modelName === 'UserTrafficLimits'
@@ -199,7 +216,7 @@ export class UsersService {
                 newUserEntity.status = 'ACTIVE';
             }
 
-            if (user.status === 'ACTIVE' && status === 'DISABLED') {
+            if (user.status !== 'DISABLED' && status === 'DISABLED') {
                 removeFromNode = true;
                 newUserEntity.status = 'DISABLED';
             }
@@ -220,13 +237,6 @@ export class UsersService {
             const updateDto: IUpdateUserDto = {
                 ...newUserEntity,
             };
-
-            if (trafficLimitBytes !== undefined) {
-                const nextTrafficLimitBytes = BigInt(trafficLimitBytes);
-                updateDto.isBaseTrafficLimited =
-                    nextTrafficLimitBytes > 0n &&
-                    user.userTraffic.usedTrafficBytes >= nextTrafficLimitBytes;
-            }
 
             if (trafficLimits !== undefined) {
                 updateDto.trafficLimits = trafficLimits.map((limit) => ({
@@ -254,39 +264,20 @@ export class UsersService {
                 }
             }
 
-            let updatedUser = await this.userRepository.update(updateDto);
+            const updateResult = await this.userRepository.updateWithReconciliation(
+                updateDto,
+                status,
+            );
 
-            if (!updatedUser) {
+            if (!updateResult) {
                 return fail(ERRORS.UPDATE_USER_ERROR);
             }
 
-            const limitsExhausted = areAllUserLimitsExhausted(updatedUser);
+            const { user: updatedUser, statusTransition } = updateResult;
 
-            if (
-                updatedUser.status === USERS_STATUS.LIMITED &&
-                !limitsExhausted &&
-                status !== USERS_STATUS.DISABLED
-            ) {
-                await this.userRepository.updateUserStatus(updatedUser.id, USERS_STATUS.ACTIVE);
-                const refreshedUser = await this.userRepository.findUniqueByCriteria(
-                    { id: updatedUser.id },
-                    { activeInternalSquads: true },
-                );
-                if (!refreshedUser) {
-                    return fail(ERRORS.UPDATE_USER_ERROR);
-                }
-                updatedUser = refreshedUser;
+            if (statusTransition === 'TO_ACTIVE') {
                 addToNode = true;
-            } else if (updatedUser.status === USERS_STATUS.ACTIVE && limitsExhausted) {
-                await this.userRepository.updateUserStatus(updatedUser.id, USERS_STATUS.LIMITED);
-                const refreshedUser = await this.userRepository.findUniqueByCriteria(
-                    { id: updatedUser.id },
-                    { activeInternalSquads: true },
-                );
-                if (!refreshedUser) {
-                    return fail(ERRORS.UPDATE_USER_ERROR);
-                }
-                updatedUser = refreshedUser;
+            } else if (statusTransition === 'TO_LIMITED') {
                 removeFromNode = true;
                 addToNode = false;
 
@@ -299,7 +290,6 @@ export class UsersService {
                 );
             } else if (
                 updatedUser.status === USERS_STATUS.ACTIVE &&
-                !limitsExhausted &&
                 (trafficLimits !== undefined || trafficLimitBytes !== undefined)
             ) {
                 addToNode = true;
@@ -330,7 +320,7 @@ export class UsersService {
             if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
                 const fieldName = String(error.meta?.field_name ?? '');
                 if (
-                    !fieldName ||
+                    (!fieldName && Boolean(dto.trafficLimits?.length)) ||
                     fieldName.includes('category_uuid') ||
                     fieldName.includes('traffic_limit_categories') ||
                     error.meta?.modelName === 'UserTrafficLimits'

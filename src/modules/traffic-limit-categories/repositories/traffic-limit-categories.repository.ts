@@ -1,3 +1,6 @@
+import type { IAutoAssignTrafficLimitCategory } from '../queries/get-auto-assign-traffic-limit-categories';
+import type { TResetPeriods } from '@contract/constants';
+
 import { TransactionHost } from '@nestjs-cls/transactional';
 import { TransactionalAdapterPrisma } from '@nestjs-cls/transactional-adapter-prisma';
 
@@ -23,6 +26,9 @@ export class TrafficLimitCategoriesRepository {
                 'trafficLimitCategories.uuid',
                 'trafficLimitCategories.name',
                 'trafficLimitCategories.description',
+                'trafficLimitCategories.isAutoAssignEnabled',
+                'trafficLimitCategories.defaultTrafficLimitBytes',
+                'trafficLimitCategories.defaultTrafficLimitStrategy',
                 'trafficLimitCategories.createdAt',
                 'trafficLimitCategories.updatedAt',
                 eb
@@ -50,6 +56,9 @@ export class TrafficLimitCategoriesRepository {
                 'trafficLimitCategories.uuid',
                 'trafficLimitCategories.name',
                 'trafficLimitCategories.description',
+                'trafficLimitCategories.isAutoAssignEnabled',
+                'trafficLimitCategories.defaultTrafficLimitBytes',
+                'trafficLimitCategories.defaultTrafficLimitStrategy',
                 'trafficLimitCategories.createdAt',
                 'trafficLimitCategories.updatedAt',
                 eb
@@ -72,6 +81,25 @@ export class TrafficLimitCategoriesRepository {
         return new TrafficLimitCategoryEntity(result);
     }
 
+    public async findAutoAssignCategories(): Promise<IAutoAssignTrafficLimitCategory[]> {
+        const result = await this.qb.kysely
+            .selectFrom('trafficLimitCategories')
+            .select([
+                'trafficLimitCategories.uuid',
+                'trafficLimitCategories.defaultTrafficLimitBytes',
+                'trafficLimitCategories.defaultTrafficLimitStrategy',
+            ])
+            .where('trafficLimitCategories.isAutoAssignEnabled', '=', true)
+            .orderBy('trafficLimitCategories.createdAt', 'asc')
+            .execute();
+
+        return result.map((item) => ({
+            uuid: item.uuid,
+            defaultTrafficLimitBytes: BigInt(item.defaultTrafficLimitBytes),
+            defaultTrafficLimitStrategy: item.defaultTrafficLimitStrategy,
+        }));
+    }
+
     public async getAffectedLimitedUserIdsByCategoryUuid(categoryUuid: string): Promise<bigint[]> {
         const result = await this.qb.kysely
             .selectFrom('userTrafficLimits')
@@ -88,11 +116,17 @@ export class TrafficLimitCategoriesRepository {
     public async create(data: {
         name: string;
         description: string | null;
+        isAutoAssignEnabled: boolean;
+        defaultTrafficLimitBytes: bigint;
+        defaultTrafficLimitStrategy: TResetPeriods;
     }): Promise<TrafficLimitCategoryEntity> {
         const result = await this.prisma.tx.trafficLimitCategories.create({
             data: {
                 name: data.name,
                 description: data.description,
+                isAutoAssignEnabled: data.isAutoAssignEnabled,
+                defaultTrafficLimitBytes: data.defaultTrafficLimitBytes,
+                defaultTrafficLimitStrategy: data.defaultTrafficLimitStrategy,
             },
         });
 
@@ -107,12 +141,18 @@ export class TrafficLimitCategoriesRepository {
         uuid: string;
         name?: string;
         description?: string | null;
+        isAutoAssignEnabled?: boolean;
+        defaultTrafficLimitBytes?: bigint;
+        defaultTrafficLimitStrategy?: TResetPeriods;
     }): Promise<TrafficLimitCategoryEntity> {
         const updated = await this.prisma.tx.trafficLimitCategories.update({
             where: { uuid: data.uuid },
             data: {
                 name: data.name,
                 description: data.description,
+                isAutoAssignEnabled: data.isAutoAssignEnabled,
+                defaultTrafficLimitBytes: data.defaultTrafficLimitBytes,
+                defaultTrafficLimitStrategy: data.defaultTrafficLimitStrategy,
             },
         });
 
@@ -126,6 +166,19 @@ export class TrafficLimitCategoriesRepository {
                 usersCount: 0,
             })
         );
+    }
+
+    public async applyCategoryToExistingUsers(
+        categoryUuid: string,
+        defaultTrafficLimitBytes: bigint,
+        defaultTrafficLimitStrategy: TResetPeriods,
+    ): Promise<void> {
+        await this.prisma.tx.$executeRaw`
+            INSERT INTO "user_traffic_limits" ("user_id", "category_uuid", "traffic_limit_bytes", "traffic_limit_strategy")
+            SELECT u."id", ${categoryUuid}::uuid, ${defaultTrafficLimitBytes}::bigint, ${defaultTrafficLimitStrategy}
+            FROM "users" u
+            ON CONFLICT ("user_id", "category_uuid") DO NOTHING
+        `;
     }
 
     public async deleteByUUID(uuid: string): Promise<void> {

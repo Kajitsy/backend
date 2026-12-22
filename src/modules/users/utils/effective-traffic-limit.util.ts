@@ -1,5 +1,5 @@
 import { getNextTrafficResetAt } from '@common/utils/get-next-traffic-reset-at.util';
-import { TResetPeriods } from '@libs/contracts/constants';
+import type { TResetPeriods } from '@libs/contracts/constants';
 
 export interface IEffectiveUserTraffic {
     trafficLimitBytes: bigint;
@@ -38,9 +38,24 @@ export function getEffectiveUserTraffic(user: {
         }
     }
 
-    let used = user.userTraffic.usedTrafficBytes;
-    for (const limit of user.trafficLimits) {
-        used += limit.usedTrafficBytes;
+    // When total > 0 (there are finite limits), sum usedTrafficBytes ONLY across buckets with limit > 0
+    // so traffic from unlimited (= 0) buckets never overflows the finite progress bar.
+    // When total === 0 (all limits are unlimited), sum all usedTrafficBytes across all buckets.
+    let used = 0n;
+    if (total > 0n) {
+        if (user.trafficLimitBytes > 0n) {
+            used += user.userTraffic.usedTrafficBytes;
+        }
+        for (const limit of user.trafficLimits) {
+            if (limit.trafficLimitBytes > 0n) {
+                used += limit.usedTrafficBytes;
+            }
+        }
+    } else {
+        used = user.userTraffic.usedTrafficBytes;
+        for (const limit of user.trafficLimits) {
+            used += limit.usedTrafficBytes;
+        }
     }
 
     const remainingTrafficBytes = total === 0n ? 0n : total > used ? total - used : 0n;
@@ -57,7 +72,11 @@ export function getEffectiveNextTrafficResetAt(user: {
     trafficLimitBytes: bigint;
     trafficLimitStrategy: TResetPeriods;
     createdAt: Date;
-    trafficLimits: { trafficLimitStrategy: TResetPeriods; createdAt: Date }[];
+    trafficLimits: {
+        trafficLimitBytes: bigint;
+        trafficLimitStrategy: TResetPeriods;
+        createdAt: Date;
+    }[];
 }): Date | null {
     if (user.trafficLimits.length === 0) {
         return getNextTrafficResetAt(user.trafficLimitStrategy, user.createdAt);
@@ -73,6 +92,9 @@ export function getEffectiveNextTrafficResetAt(user: {
     }
 
     for (const limit of user.trafficLimits) {
+        if (limit.trafficLimitBytes === 0n) {
+            continue;
+        }
         const limitNext = getNextTrafficResetAt(limit.trafficLimitStrategy, limit.createdAt);
         if (limitNext !== null) {
             dates.push(limitNext);
@@ -130,11 +152,18 @@ export function isUserEligibleForNode(
     return !user.isBaseTrafficLimited;
 }
 
-export function areAllUserLimitsExhausted(user: {
-    trafficLimitBytes: bigint;
-    userTraffic: { usedTrafficBytes: bigint; isBaseTrafficLimited?: boolean };
-    trafficLimits: { trafficLimitBytes: bigint; usedTrafficBytes: bigint; isLimited?: boolean }[];
-}): boolean {
+export function areAllUserLimitsExhausted(
+    user: {
+        trafficLimitBytes: bigint;
+        userTraffic: { usedTrafficBytes: bigint; isBaseTrafficLimited?: boolean };
+        trafficLimits: {
+            trafficLimitBytes: bigint;
+            usedTrafficBytes: bigint;
+            isLimited?: boolean;
+        }[];
+    },
+    hasUncoveredBaseNode = false,
+): boolean {
     const baseExhausted =
         user.trafficLimitBytes > 0n && user.userTraffic.usedTrafficBytes >= user.trafficLimitBytes;
 
@@ -142,10 +171,12 @@ export function areAllUserLimitsExhausted(user: {
         return baseExhausted;
     }
 
-    const allCustomExhausted = user.trafficLimits.every(
+    const allCategoriesExhausted = user.trafficLimits.every(
         (limit) =>
             limit.trafficLimitBytes > 0n && limit.usedTrafficBytes >= limit.trafficLimitBytes,
     );
 
-    return allCustomExhausted && (user.trafficLimitBytes === 0n || baseExhausted);
+    const baseAllowsTraffic = user.trafficLimitBytes > 0n ? !baseExhausted : hasUncoveredBaseNode;
+
+    return allCategoriesExhausted && !baseAllowsTraffic;
 }
