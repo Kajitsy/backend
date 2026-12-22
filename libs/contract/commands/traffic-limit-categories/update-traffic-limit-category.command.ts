@@ -2,7 +2,10 @@ import { z } from 'zod';
 
 import { REST_API, TRAFFIC_LIMIT_CATEGORIES_ROUTES } from '../../api';
 import { getEndpointDetails, RESET_PERIODS } from '../../constants';
-import { TrafficLimitCategorySchema } from '../../models';
+import {
+    TrafficLimitCategorySchema,
+    TrafficLimitCategoryTagRulesInputArraySchema,
+} from '../../models';
 
 export namespace UpdateTrafficLimitCategoryCommand {
     export const url = REST_API.TRAFFIC_LIMIT_CATEGORIES.UPDATE;
@@ -30,6 +33,7 @@ export namespace UpdateTrafficLimitCategoryCommand {
         defaultTrafficLimitBytes: z.int().min(0).optional(),
         defaultTrafficLimitStrategy: z.enum(RESET_PERIODS).optional(),
         applyToExistingUsers: z.boolean().optional(),
+        tagRules: TrafficLimitCategoryTagRulesInputArraySchema.optional(),
     });
 
     export const ResponseSchema = z.object({

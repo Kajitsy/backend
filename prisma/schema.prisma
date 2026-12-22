@@ -685,6 +685,7 @@ model TrafficLimitCategories {
 
   nodes             Nodes[]
   userTrafficLimits UserTrafficLimits[]
+  tagRules          TrafficLimitCategoryTagRules[]
 
   @@index([isAutoAssignEnabled])
   @@map("traffic_limit_categories")
@@ -715,4 +716,24 @@ model UserTrafficLimits {
   @@index([categoryUuid, isLimited])
   @@index([trafficLimitStrategy, isLimited])
   @@map("user_traffic_limits")
+}
+
+model TrafficLimitCategoryTagRules {
+  uuid         String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  categoryUuid String @map("category_uuid") @db.Uuid
+  tag          String @map("tag") @db.VarChar(16)
+
+  trafficLimitBytes    BigInt @default(0) @map("traffic_limit_bytes")
+  /// @kyselyType('NO_RESET' | 'DAY' | 'WEEK' | 'MONTH' | 'MONTH_ROLLING')
+  trafficLimitStrategy String @default("NO_RESET") @map("traffic_limit_strategy")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  category TrafficLimitCategories @relation(fields: [categoryUuid], references: [uuid], onDelete: Cascade)
+
+  @@unique([categoryUuid, tag])
+  @@index([tag])
+  @@index([categoryUuid])
+  @@map("traffic_limit_category_tag_rules")
 }

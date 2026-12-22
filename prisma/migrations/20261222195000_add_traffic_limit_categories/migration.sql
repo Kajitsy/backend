@@ -76,3 +76,28 @@ ALTER TABLE "user_traffic_limits" ADD CONSTRAINT "user_traffic_limits_user_id_fk
 
 -- AddForeignKey
 ALTER TABLE "user_traffic_limits" ADD CONSTRAINT "user_traffic_limits_category_uuid_fkey" FOREIGN KEY ("category_uuid") REFERENCES "traffic_limit_categories"("uuid") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- CreateTable
+CREATE TABLE "traffic_limit_category_tag_rules" (
+    "uuid" UUID NOT NULL DEFAULT gen_random_uuid(),
+    "category_uuid" UUID NOT NULL,
+    "tag" VARCHAR(16) NOT NULL,
+    "traffic_limit_bytes" BIGINT NOT NULL DEFAULT 0,
+    "traffic_limit_strategy" TEXT NOT NULL DEFAULT 'NO_RESET',
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "traffic_limit_category_tag_rules_pkey" PRIMARY KEY ("uuid")
+);
+
+-- CreateIndex
+CREATE UNIQUE INDEX "traffic_limit_category_tag_rules_category_uuid_tag_key" ON "traffic_limit_category_tag_rules"("category_uuid", "tag");
+
+-- CreateIndex
+CREATE INDEX "traffic_limit_category_tag_rules_tag_idx" ON "traffic_limit_category_tag_rules"("tag");
+
+-- CreateIndex
+CREATE INDEX "traffic_limit_category_tag_rules_category_uuid_idx" ON "traffic_limit_category_tag_rules"("category_uuid");
+
+-- AddForeignKey
+ALTER TABLE "traffic_limit_category_tag_rules" ADD CONSTRAINT "traffic_limit_category_tag_rules_category_uuid_fkey" FOREIGN KEY ("category_uuid") REFERENCES "traffic_limit_categories"("uuid") ON DELETE CASCADE ON UPDATE CASCADE;
